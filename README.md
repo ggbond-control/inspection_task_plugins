@@ -40,6 +40,15 @@
 | `InspectionReport` | 生成本地巡检报告与媒体事件归档（支持 `scripts/fetch_inspection_reports.py` 拉取与生成 PDF） |
 | `EnergyUsage` | 记录路线与导航段能耗统计（JSONL）及运行中 checkpoint |
 
+## 目录约定
+
+- `src/config/` 存放任务配置解析和设备标定实现。
+- `src/executors/` 存放动作插件、执行器及辅助实现。
+- `src/monitoring/` 存放传感器监控、设备属性与健康检查。
+- `src/platform/` 存放平台上报、巡检报告与能耗统计。
+- `test/unit/` 存放 C++ 测试、共享测试头文件与报告工具测试。
+- `test/chain/` 存放 Python 链路测试。
+
 ## 构建与测试
 
 仅修改插件实现时可单独编译本包；若修改了 `inspection_task_hub` 插件契约，需先编译两个包：
@@ -52,7 +61,7 @@ source install/setup.bash
 colcon build --packages-select inspection_task_plugins
 source install/local_setup.bash
 
-colcon test --packages-select inspection_task_plugins --output-on-failure
+colcon test --packages-select inspection_task_plugins --ctest-args " --output-on-failure"
 colcon test-result --verbose
 ```
 

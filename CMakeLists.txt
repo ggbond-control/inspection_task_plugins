@@ -26,26 +26,26 @@ find_package(nlohmann_json REQUIRED)
 find_package(CURL REQUIRED)
 
 add_library(inspection_task_plugins SHARED
-  src/service_topic_plugin.cpp
-  src/trigger_task_plugin.cpp
-  src/motion_command_plugin.cpp
-  src/gimbal_task_plugin.cpp
-  src/obstacle_snapshot.cpp
-  src/light_controller.cpp
-  src/diagnostic_sensor_plugin.cpp
-  src/sensor_properties.cpp
-  src/sensor_properties_plugin.cpp
-  src/media_tasks_plugin.cpp
+  src/executors/service_topic_plugin.cpp
+  src/executors/trigger_task_plugin.cpp
+  src/executors/motion_command_plugin.cpp
+  src/executors/gimbal_task_plugin.cpp
+  src/executors/obstacle_snapshot.cpp
+  src/executors/light_controller.cpp
+  src/monitoring/diagnostic_sensor_plugin.cpp
+  src/monitoring/sensor_properties.cpp
+  src/monitoring/sensor_properties_plugin.cpp
+  src/executors/media_tasks_plugin.cpp
   src/executors/capture_task_executor.cpp
   src/executors/algorithm_task_executor.cpp
   src/executors/algorithm_result_media_manager.cpp
-  src/core/config/capture_task_config.cpp
-  src/core/config/algorithm_task_config.cpp
-  src/core/config/alarm_task_config.cpp
-  src/core/config/gimbal_task_config.cpp
-  src/core/config/device_calibration.cpp
-  src/core/config/motion_task_config.cpp
-  src/core/config/trigger_alarm_config.cpp
+  src/config/capture_task_config.cpp
+  src/config/algorithm_task_config.cpp
+  src/config/alarm_task_config.cpp
+  src/config/gimbal_task_config.cpp
+  src/config/device_calibration.cpp
+  src/config/motion_task_config.cpp
+  src/config/trigger_alarm_config.cpp
   src/monitoring/health_plugins.cpp
   src/monitoring/sensor_monitor_plugin.cpp
   src/monitoring/gas_monitor.cpp
@@ -75,22 +75,22 @@ install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINA
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(localization_loss_test test/localization_loss_test.cpp)
+  ament_add_gtest(localization_loss_test test/unit/localization_loss_test.cpp)
   target_include_directories(localization_loss_test PRIVATE include)
   ament_target_dependencies(localization_loss_test diagnostic_msgs)
-  ament_add_gtest(gimbal_pose_resolver_test test/gimbal_pose_resolver_test.cpp)
+  ament_add_gtest(gimbal_pose_resolver_test test/unit/gimbal_pose_resolver_test.cpp)
   target_include_directories(gimbal_pose_resolver_test PRIVATE include)
   ament_target_dependencies(gimbal_pose_resolver_test nav_msgs)
   target_link_libraries(gimbal_pose_resolver_test inspection_task_hub::task_hub_plugin_api)
-  ament_add_gtest(sensor_properties_test test/sensor_properties_test.cpp src/sensor_properties.cpp)
+  ament_add_gtest(sensor_properties_test test/unit/sensor_properties_test.cpp src/monitoring/sensor_properties.cpp)
   target_include_directories(sensor_properties_test PRIVATE include)
   ament_target_dependencies(sensor_properties_test diagnostic_msgs)
-  ament_add_gtest(thermal_camera_status_test test/thermal_camera_status_test.cpp)
+  ament_add_gtest(thermal_camera_status_test test/unit/thermal_camera_status_test.cpp)
   target_include_directories(thermal_camera_status_test PRIVATE include)
   target_link_libraries(thermal_camera_status_test inspection_task_plugins inspection_task_hub::task_hub_plugin_api)
   ament_target_dependencies(thermal_camera_status_test rclcpp diagnostic_msgs)
   foreach(sensor_test IN ITEMS atmospheric_monitor_test ultrahigh_monitor_test alarm_rearm_smoke_test smoke_alarm_metadata_test)
-    add_executable(${sensor_test} test/${sensor_test}.cpp)
+    add_executable(${sensor_test} test/unit/${sensor_test}.cpp)
     target_include_directories(${sensor_test} PRIVATE include)
     target_link_libraries(${sensor_test} inspection_task_plugins inspection_task_hub::task_hub_alarm_policy)
   endforeach()
@@ -108,83 +108,83 @@ if(BUILD_TESTING)
     ENVIRONMENT "ROS_DOMAIN_ID=177;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;RMW_IMPLEMENTATION=rmw_fastrtps_cpp")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()
-  ament_add_gtest(inspection_report_manager_test test/inspection_report_manager_test.cpp)
+  ament_add_gtest(inspection_report_manager_test test/unit/inspection_report_manager_test.cpp)
   target_include_directories(inspection_report_manager_test PRIVATE include)
   target_link_libraries(inspection_report_manager_test inspection_task_plugins
     inspection_task_hub::task_hub_plugin_api JsonCpp::JsonCpp)
-  add_executable(energy_usage_recorder_test test/energy_usage_recorder_test.cpp)
+  add_executable(energy_usage_recorder_test test/unit/energy_usage_recorder_test.cpp)
   target_include_directories(energy_usage_recorder_test PRIVATE include)
   target_link_libraries(energy_usage_recorder_test inspection_task_plugins inspection_task_hub::task_hub_plugin_api)
   add_test(NAME energy_usage_recorder_test COMMAND energy_usage_recorder_test)
   add_test(NAME fetch_inspection_reports_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/fetch_inspection_reports_test.py)
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/unit/fetch_inspection_reports_test.py)
   set_tests_properties(fetch_inspection_reports_test PROPERTIES TIMEOUT 30)
   add_test(NAME fetch_inspection_reports_pdf_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/fetch_inspection_reports_pdf_test.py)
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/unit/fetch_inspection_reports_pdf_test.py)
   set_tests_properties(fetch_inspection_reports_pdf_test PROPERTIES TIMEOUT 60)
   get_filename_component(task_hub_prefix "${inspection_task_hub_DIR}/../../.." ABSOLUTE)
   foreach(task_test IN ITEMS set_mode_task_test set_speed_limit_task_test set_gait_task_test
       manual_focus_calibration_test device_calibration_test)
-    ament_add_gtest(${task_test} test/${task_test}.cpp)
+    ament_add_gtest(${task_test} test/unit/${task_test}.cpp)
     target_include_directories(${task_test} PRIVATE include)
     target_link_libraries(${task_test} inspection_task_plugins inspection_task_hub::task_hub_core)
   endforeach()
   target_compile_definitions(manual_focus_calibration_test PRIVATE
     CALIBRATION_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/manual_focus_calibration.yaml")
   foreach(config_test IN ITEMS route_manager_multi_waypoint_defaults_test trigger_alarm_task_test)
-    add_executable(${config_test} test/${config_test}.cpp)
+    add_executable(${config_test} test/unit/${config_test}.cpp)
     target_include_directories(${config_test} PRIVATE include)
     target_link_libraries(${config_test} inspection_task_plugins inspection_task_hub::task_hub_core)
     add_test(NAME ${config_test} COMMAND ${config_test})
   endforeach()
-  ament_add_gtest(capture_task_config_test test/capture_task_config_test.cpp)
+  ament_add_gtest(capture_task_config_test test/unit/capture_task_config_test.cpp)
   target_include_directories(capture_task_config_test PRIVATE include)
   target_link_libraries(capture_task_config_test inspection_task_plugins inspection_task_hub::task_hub_core)
-  ament_add_gtest(thermal_alarm_config_test test/thermal_alarm_config_test.cpp)
+  ament_add_gtest(thermal_alarm_config_test test/unit/thermal_alarm_config_test.cpp)
   target_include_directories(thermal_alarm_config_test PRIVATE include)
   target_link_libraries(thermal_alarm_config_test inspection_task_plugins inspection_task_hub::task_hub_core)
   target_compile_definitions(thermal_alarm_config_test PRIVATE
     THERMAL_EXAMPLE_ROUTE="${task_hub_prefix}/share/inspection_task_hub/config/selected_region_thermal_example.yaml")
-  add_executable(call_num_algo_task_test test/call_num_algo_task_test.cpp)
+  add_executable(call_num_algo_task_test test/unit/call_num_algo_task_test.cpp)
   target_include_directories(call_num_algo_task_test PRIVATE include)
   target_link_libraries(call_num_algo_task_test inspection_task_plugins inspection_task_hub::task_hub_core)
   add_test(NAME call_num_algo_task_test COMMAND call_num_algo_task_test)
   set(task_hub_node "${task_hub_prefix}/lib/inspection_task_hub/task_hub_node")
   add_test(NAME device_calibration_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/device_calibration_chain_test.py "${task_hub_node}")
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/device_calibration_chain_test.py "${task_hub_node}")
   set_tests_properties(device_calibration_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   add_test(NAME platform_sink_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/platform_sink_chain_test.py "${task_hub_node}")
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/platform_sink_chain_test.py "${task_hub_node}")
   set_tests_properties(platform_sink_chain_test PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
-  ament_add_gtest(algorithm_result_media_manager_test test/algorithm_result_media_manager_test.cpp)
+  ament_add_gtest(algorithm_result_media_manager_test test/unit/algorithm_result_media_manager_test.cpp)
   target_include_directories(algorithm_result_media_manager_test PRIVATE include)
   target_link_libraries(algorithm_result_media_manager_test inspection_task_plugins)
   add_test(NAME thermal_alarm_reporting_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/thermal_alarm_reporting_chain_test.py "${task_hub_node}")
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/thermal_alarm_reporting_chain_test.py "${task_hub_node}")
   set_tests_properties(thermal_alarm_reporting_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   add_test(NAME single_detection_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/single_detection_chain_test.py "${task_hub_node}")
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/single_detection_chain_test.py "${task_hub_node}")
   set_tests_properties(single_detection_chain_test PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
   add_test(NAME visual_algorithm_alarm_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/visual_algorithm_alarm_test.py "${task_hub_node}")
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/visual_algorithm_alarm_test.py "${task_hub_node}")
   set_tests_properties(visual_algorithm_alarm_test PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE)
   add_test(NAME task_plugin_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/task_plugin_chain_test.py)
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/task_plugin_chain_test.py)
   set_tests_properties(task_plugin_chain_test PROPERTIES TIMEOUT 60)
   add_test(NAME mode_action_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/mode_action_chain_test.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/mode_action_chain_test.py
       "${task_hub_node}")
   set_tests_properties(mode_action_chain_test PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
   add_test(NAME set_speed_limit_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/set_speed_limit_chain_test.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/set_speed_limit_chain_test.py
       "${task_hub_node}")
   set_tests_properties(set_speed_limit_chain_test PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE)
   add_test(NAME gimbal_camera_settings_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/gimbal_camera_settings_chain_test.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/gimbal_camera_settings_chain_test.py
       "${task_hub_node}")
   set_tests_properties(gimbal_camera_settings_chain_test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
   add_test(NAME gimbal_horizon_chain_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/gimbal_horizon_chain_test.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/gimbal_horizon_chain_test.py
       "${task_hub_node}")
   set_tests_properties(gimbal_horizon_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   install(TARGETS alarm_rearm_smoke_test atmospheric_monitor_test ultrahigh_monitor_test

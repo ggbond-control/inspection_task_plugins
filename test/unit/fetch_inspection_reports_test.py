@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/fetch_inspection_reports.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/fetch_inspection_reports.py"
 spec = importlib.util.spec_from_file_location("fetch_inspection_reports", SCRIPT)
 fetch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fetch)
