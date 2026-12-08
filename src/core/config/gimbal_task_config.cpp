@@ -1,6 +1,8 @@
 #include "executors/business_task_config.hpp"
+#include "executors/device_calibration.hpp"
 #include "executors/media_task_config.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -183,7 +185,6 @@ void parse_gimbal_pose(TaskDef& task, const YAML::Node& node, const YAML::Node& 
     if (gimbal_node["timeout_seconds"]) {
       config.command_timeout_seconds = gimbal_node["timeout_seconds"].as<uint32_t>();
     }
-    task.requires_device_calibration = config.command_type == "dual_coordinate";
   }
 }
 
@@ -200,6 +201,40 @@ void validate_task_camera_config(const TaskDef& task, RouteDef::CoordinateType c
     // Keep zero as the automatic sentinel; resolve against live odometry
     // for every execution, retry and repeat, without mutating the route.
   }
+}
+
+namespace {
+
+constexpr char calibration_key[] = "inspection_task_plugins.gimbal.calibration";
+
+const DeviceCalibration* route_calibration(const RouteDef& route) {
+  const auto found = route.plugin_config.find(calibration_key);
+  return found == route.plugin_config.end() ? nullptr : std::any_cast<DeviceCalibration>(&found->second);
+}
+
+}  // namespace
+
+void prepare_gimbal_calibration(RouteDef& route, std::vector<Event>& notices,
+                                const std::function<std::string()>& calibration_path) {
+  const bool required = std::any_of(route.waypoints.begin(), route.waypoints.end(), [](const auto& waypoint) {
+    return std::any_of(waypoint.tasks.begin(), waypoint.tasks.end(), [](const TaskDef& task) {
+      const auto* config = std::any_cast<GimbalTaskConfig>(&task.plugin_payload);
+      return config && config->command_type == "dual_coordinate";
+    });
+  });
+  if (!required) return;
+
+  auto calibration = load_device_calibration(calibration_path());
+  const auto& offset = calibration.gimbal_mount_offset;
+  Event notice{};
+  notice.event_type = "device_calibration_loaded";
+  notice.level = "INFO";
+  notice.message = "Device calibration: path=" + calibration.source_path +
+      " version=" + std::to_string(calibration.version) +
+      " mount_offset=[" + std::to_string(offset[0]) + "," +
+      std::to_string(offset[1]) + "," + std::to_string(offset[2]) + "] meters";
+  route.plugin_config.emplace(calibration_key, std::move(calibration));
+  notices.push_back(std::move(notice));
 }
 
 void register_gimbal_config(const RegisterConfig& add) {
@@ -256,7 +291,9 @@ void register_gimbal_config(const RegisterConfig& add) {
     command.config = config;
     command.expected_robot_pose = {waypoint.x, waypoint.y, waypoint.z, waypoint.qx,
                                    waypoint.qy, waypoint.qz, waypoint.qw};
-    if (route.device_calibration) command.mount_offset = route.device_calibration->gimbal_mount_offset;
+    if (const auto* calibration = route_calibration(route)) {
+      command.mount_offset = calibration->gimbal_mount_offset;
+    }
     event.timeout_seconds = config.command_timeout_seconds;
     event.platform_case_id = config.platform_case_id;
     event.plugin_payload = std::move(command);

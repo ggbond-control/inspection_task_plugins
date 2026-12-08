@@ -128,6 +128,11 @@ void GimbalTaskExecutor::initialize(TaskPluginContext& context) {
     }
     context.register_config(type, std::move(parser), std::move(options));
   });
+  context.register_route_preparer([this](RouteDef& route, std::vector<Event>& notices) {
+    prepare_gimbal_calibration(route, notices, [this]() {
+      return node_->get_parameter("device_calibration_file").as_string();
+    });
+  });
   context.register_executor(*this);
 }
 

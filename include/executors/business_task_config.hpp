@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "core/config/task_config_parser.hpp"
 #include "core/model/event_bus.hpp"
 
@@ -65,6 +67,8 @@ struct TriggerAlarmConfig {
 using RegisterConfig = std::function<void(const std::string&, TaskConfigParserRegistry::Parser, TaskConfigOptions)>;
 
 void register_gimbal_config(const RegisterConfig& add);
+void prepare_gimbal_calibration(RouteDef& route, std::vector<Event>& notices,
+                                const std::function<std::string()>& calibration_path);
 void register_motion_config(const RegisterConfig& add);
 void register_trigger_alarm_config(const RegisterConfig& add);
 

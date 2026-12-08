@@ -43,6 +43,7 @@ add_library(inspection_task_plugins SHARED
   src/core/config/algorithm_task_config.cpp
   src/core/config/alarm_task_config.cpp
   src/core/config/gimbal_task_config.cpp
+  src/core/config/device_calibration.cpp
   src/core/config/motion_task_config.cpp
   src/core/config/trigger_alarm_config.cpp
   src/monitoring/sensor_monitor_plugin.cpp

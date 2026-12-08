@@ -26,6 +26,14 @@ class DeviceCalibrationTest : public ::testing::Test {
     calibration_path = (dir / "calibration.yaml").string();
     WriteCalibration("[0.23, -0.02, 0.25]");
     WriteRoute();
+    coordinator.get_route_manager().task_config_parsers().add_route_preparer(
+        [this](RouteDef& route, std::vector<Event>& notices) {
+          inspection_task_plugins::prepare_gimbal_calibration(route, notices,
+              [this]() { return calibration_path; });
+        });
+    coordinator.get_event_bus().subscribe("device_calibration_loaded", [this](const Event& event) {
+      calibration_notices.push_back(event.message);
+    });
     coordinator.get_event_bus().subscribe("execute_gimbal_task", [this](const Event& e) {
       commands.push_back(e);
     });
@@ -58,7 +66,7 @@ class DeviceCalibrationTest : public ::testing::Test {
             command_type: )yaml" << command << "\n";
   }
   bool Start(std::string* error = nullptr) {
-    return coordinator.start_route(route_path, error, calibration_path);
+    return coordinator.start_route(route_path, error);
   }
   void Arrive() {
     coordinator.process_route();
@@ -69,6 +77,7 @@ class DeviceCalibrationTest : public ::testing::Test {
   std::string route_path, calibration_path;
   TaskCoordinator coordinator;
   std::vector<Event> commands;
+  std::vector<std::string> calibration_notices;
   int navigation_count = 0;
 };
 
@@ -87,6 +96,9 @@ TEST_F(DeviceCalibrationTest, LocalFileOverridesLegacyRouteAndReachesCommand) {
   ASSERT_TRUE(Start());
   Arrive();
   ASSERT_EQ(commands.size(), 1U);
+  ASSERT_EQ(calibration_notices.size(), 1U);
+  EXPECT_NE(calibration_notices.front().find("mount_offset=[0.230000,-0.020000,0.250000] meters"),
+            std::string::npos);
   EXPECT_DOUBLE_EQ(gimbal_command(commands[0]).mount_offset[0], .23);
   EXPECT_DOUBLE_EQ(gimbal_command(commands[0]).mount_offset[1], -.02);
   EXPECT_DOUBLE_EQ(gimbal_command(commands[0]).mount_offset[2], .25);
@@ -148,7 +160,7 @@ TEST_F(DeviceCalibrationTest, AngleRouteDoesNotRequireCalibration) {
   WriteRoute("angle");
   std::filesystem::remove(calibration_path);
   ASSERT_TRUE(Start());
-  EXPECT_FALSE(coordinator.get_route_manager().get_current_route().device_calibration);
+  EXPECT_TRUE(calibration_notices.empty());
   Arrive();
   ASSERT_EQ(commands.size(), 1U);
   EXPECT_EQ(gimbal_command(commands[0]).config.command_type, "angle");
