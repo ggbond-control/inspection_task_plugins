@@ -1,3 +1,5 @@
+#include "executors/business_task_config.hpp"
+
 #include <cmath>
 
 #include <nlohmann/json.hpp>
@@ -129,6 +131,9 @@ void MotionCommandExecutor::initialize(TaskPluginContext& context) {
   speed_limit_state_sub_ = node.create_subscription<std_msgs::msg::String>(
       "/navigation/speed_limit_state", rclcpp::QoS(1).reliable().transient_local(),
       [this](std_msgs::msg::String::ConstSharedPtr message) { on_speed_limit_state(message); });
+  register_motion_config([&context](const auto& type, auto parser, auto options) {
+    context.register_config(type, std::move(parser), std::move(options));
+  });
   context.register_executor(*this);
 }
 
@@ -152,7 +157,7 @@ void MotionCommandExecutor::on_execute_set_gait_task(const Event& event) {
     return;
   }
 
-  const std::string& gait = event.gait;
+  const std::string& gait = std::any_cast<const SetGaitTaskConfig&>(event.plugin_payload).gait;
   log_("ACTION_TX", "SetGait goal: " + std::string("task_id=" + std::to_string(event.task_id) + ", gait=" + gait));
   send_set_gait_command(event);
 }
@@ -248,7 +253,7 @@ void MotionCommandExecutor::poll_mode_command() {
     result_(event, success, reason);
   }
   if (!pending && std::chrono::steady_clock::now() >= next_mode_cleanup_attempt_) {
-    if (const auto cleanup = route_.take_cleanup("execute_mode_task")) {
+    if (const auto cleanup = route_.take_cleanup(RouteCommandResource::Mode)) {
       next_mode_cleanup_attempt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       send_mode_command(*cleanup);
     }
@@ -365,7 +370,7 @@ void MotionCommandExecutor::poll_set_speed_limit_command() {
     result_(completed->event, success, reason);
   }
   if (!pending && std::chrono::steady_clock::now() >= next_speed_cleanup_attempt_) {
-    if (const auto cleanup = route_.take_cleanup("execute_set_speed_limit_task")) {
+    if (const auto cleanup = route_.take_cleanup(RouteCommandResource::SpeedLimit)) {
       next_speed_cleanup_attempt_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       send_set_speed_limit_command(*cleanup);
     }
@@ -378,11 +383,12 @@ void MotionCommandExecutor::send_set_gait_command(const Event& event) {
                                     "Set gait service unavailable");
     return;
   }
+  const auto& gait = std::any_cast<const SetGaitTaskConfig&>(event.plugin_payload).gait;
   auto request = std::make_shared<rcl_interfaces::srv::SetParameters::Request>();
   rcl_interfaces::msg::Parameter parameter;
   parameter.name = "gait";
   parameter.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
-  parameter.value.string_value = event.gait;
+  parameter.value.string_value = gait;
   request->parameters.push_back(parameter);
   try {
     std::lock_guard<std::mutex> lock(pending_route_commands_mutex_);
@@ -392,7 +398,7 @@ void MotionCommandExecutor::send_set_gait_command(const Event& event) {
         std::chrono::seconds(std::max(1U, event.timeout_seconds));
     pending.future = RouteServiceFuture<rcl_interfaces::srv::SetParameters>(set_gait_client_, request);
     pending_gait_ = std::move(pending);
-    log_("SERVICE_TX", "SetParameters set_gait request sent: gait=" + event.gait);
+    log_("SERVICE_TX", "SetParameters set_gait request sent: gait=" + gait);
   } catch (const std::exception& exc) {
     result_(event, false, exc.what());
   }
@@ -416,7 +422,7 @@ void MotionCommandExecutor::poll_set_gait_command() {
   // Do not hold the ROS request mutex while entering the coordinator.
   if (timed_out) {
     route_.suspend_until_result(*timed_out);
-    log_("SERVICE_RX", "Set gait timed out; waiting for late result, gait=" + timed_out->gait);
+    log_("SERVICE_RX", "Set gait timed out; waiting for late result, gait=" + std::any_cast<const SetGaitTaskConfig&>(timed_out->plugin_payload).gait);
     if (route_.route_state() == RouteStateEnum::PAUSED) {
       route_.publish_route_paused();
       error_(*timed_out, "set_gait.timeout", "步态切换结果未知",
@@ -438,15 +444,16 @@ void MotionCommandExecutor::poll_set_gait_command() {
     reason = exc.what();
   }
   const auto& event = completed->event;
+  const auto& gait = std::any_cast<const SetGaitTaskConfig&>(event.plugin_payload).gait;
   log_("ACTION_RX", "SetGait event: result task_id=" + std::to_string(event.task_id) +
-      ", gait=" + event.gait + ", success=" + (success ? "true" : "false") + ", reason=" + reason);
+      ", gait=" + gait + ", success=" + (success ? "true" : "false") + ", reason=" + reason);
   if (route_.route_state() == RouteStateEnum::RUNNING ||
       route_.route_state() == RouteStateEnum::PAUSED) {
     if (success) {
       publish_(event, "set_gait.complete", "步态切换完成", "info",
           {event_field("task_id", "动作ID", "integer", std::to_string(event.task_id)),
            event_field("waypoint_id", "航点ID", "integer", std::to_string(event.waypoint_id)),
-           event_field("gait", "目标步态", "text", event.gait)});
+           event_field("gait", "目标步态", "text", gait)});
     }
     else error_(event, "set_gait.error", "步态切换失败", reason);
   }

@@ -4,6 +4,20 @@
 
 namespace inspection_task_hub::task_config {
 
+struct CameraRouteDefaults {
+  std::string camera_type = "visible";
+  uint32_t command_timeout_seconds = 5;
+};
+
+CameraRouteDefaults camera_route_defaults(const RouteDef& route);
+RouteConfigOptions camera_route_options();
+
+struct AlgorithmTaskConfig {
+  bool use_camera_settings = false;
+};
+
+bool uses_camera_settings(const TaskDef& task);
+
 void parse_capture(TaskDef&, const YAML::Node&, const YAML::Node&);
 void parse_capture_alias(TaskDef&, const YAML::Node&);
 void parse_algorithm(TaskDef&, const YAML::Node&, const YAML::Node&);

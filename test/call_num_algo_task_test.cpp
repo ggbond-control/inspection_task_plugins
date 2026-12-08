@@ -187,10 +187,10 @@ int main() {
                                                  first.route_execution_id, first.execution_id);
     timeout_coordinator.process_route();
     ok &= require(deadline_attempts.size() == 2 &&
-                      deadline_attempts.back().algorithm_deadline == first.algorithm_deadline,
+                      deadline_attempts.back().task_deadline == first.task_deadline,
                   "a retry shares the first attempt's deadline");
     const auto last = deadline_attempts.back();
-    std::this_thread::sleep_until(first.algorithm_deadline);
+    std::this_thread::sleep_until(first.task_deadline);
     timeout_coordinator.process_route();
     timeout_coordinator.on_algorithm_task_result(last.task_id, true, true, {},
                                                  last.route_execution_id, last.execution_id);

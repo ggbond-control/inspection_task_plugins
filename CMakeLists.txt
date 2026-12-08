@@ -42,6 +42,9 @@ add_library(inspection_task_plugins SHARED
   src/core/config/capture_task_config.cpp
   src/core/config/algorithm_task_config.cpp
   src/core/config/alarm_task_config.cpp
+  src/core/config/gimbal_task_config.cpp
+  src/core/config/motion_task_config.cpp
+  src/core/config/trigger_alarm_config.cpp
   src/monitoring/sensor_monitor_plugin.cpp
   src/monitoring/gas_monitor.cpp
   src/monitoring/thermal_camera_monitor.cpp
@@ -92,6 +95,20 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()
   get_filename_component(task_hub_prefix "${inspection_task_hub_DIR}/../../.." ABSOLUTE)
+  foreach(task_test IN ITEMS set_mode_task_test set_speed_limit_task_test set_gait_task_test
+      manual_focus_calibration_test device_calibration_test)
+    ament_add_gtest(${task_test} test/${task_test}.cpp)
+    target_include_directories(${task_test} PRIVATE include)
+    target_link_libraries(${task_test} inspection_task_plugins inspection_task_hub::task_hub_core)
+  endforeach()
+  target_compile_definitions(manual_focus_calibration_test PRIVATE
+    CALIBRATION_SOURCE_PATH="${task_hub_prefix}/share/inspection_task_hub/config/manual_focus_calibration.yaml")
+  foreach(config_test IN ITEMS route_manager_multi_waypoint_defaults_test trigger_alarm_task_test)
+    add_executable(${config_test} test/${config_test}.cpp)
+    target_include_directories(${config_test} PRIVATE include)
+    target_link_libraries(${config_test} inspection_task_plugins inspection_task_hub::task_hub_core)
+    add_test(NAME ${config_test} COMMAND ${config_test})
+  endforeach()
   ament_add_gtest(capture_task_config_test test/capture_task_config_test.cpp)
   target_include_directories(capture_task_config_test PRIVATE include)
   target_link_libraries(capture_task_config_test inspection_task_plugins inspection_task_hub::task_hub_core)

@@ -1,4 +1,5 @@
 #include <memory>
+#include <set>
 
 #include <pluginlib/class_list_macros.hpp>
 
@@ -23,6 +24,18 @@ class MediaTasksPlugin final : public inspection_task_hub::ITaskPlugin {
     algorithm_->initialize_capture(action, group_);
 
     namespace config = inspection_task_hub::task_config;
+    context.register_failure_fallback([](const auto& defaults, const std::string& type) {
+      using inspection_task_hub::TaskFailureHandlingEnum;
+      // Historical routes used capture as the fallback outside this set.
+      static const std::set<std::string> independent{
+          "gimbal", "capture", "stand", "lie", "set_perception_mode", "set_obstacle_policy",
+          "set_speed_limit", "set_gait", "infrared_alarm", "gas_alarm", "atmospheric_alarm",
+          "ultrahigh_alarm", "thermal_alarm", "acoustic_alarm", "call_algorithm"};
+      const auto capture = defaults.tasks.find("capture");
+      return capture != defaults.tasks.end() && independent.count(type) == 0
+          ? capture->second : TaskFailureHandlingEnum::SKIP;
+    });
+    context.register_route_config("gimbal_config", config::camera_route_options());
     context.register_config("capture", config::parse_capture, config::capture_config_options());
     for (const auto* type : {"capture_video", "capture_photo", "photo", "visual_inspection"}) {
       context.register_config(type, [](auto& task, const auto& node, const auto&) {
@@ -50,7 +63,7 @@ class MediaTasksPlugin final : public inspection_task_hub::ITaskPlugin {
           [this]() { return algorithm_->current_platform_bid(); },
           [this, task_definition](uint32_t id, const auto& goal, std::chrono::milliseconds timeout) {
             const auto task = task_definition(id);
-            auto future = capture_->client(task && task->use_camera_settings)->async_cancel_goal(goal);
+            auto future = capture_->client(task && inspection_task_hub::task_config::uses_camera_settings(*task))->async_cancel_goal(goal);
             return future.wait_for(timeout) == std::future_status::ready;
           }
         });

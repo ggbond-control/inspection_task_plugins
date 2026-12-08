@@ -14,8 +14,7 @@ TEST(CaptureTaskConfig, LegacyVideoAliasKeepsDefaultsAndRoundTripsThroughPlugin)
   }, task_config::capture_alias_options());
 
   RouteDef route;
-  route.photo_defaults.camera_type = "thermal";
-  route.photo_defaults.command_timeout_seconds = 19;
+  route.plugin_config["gimbal_config"] = task_config::CameraRouteDefaults{"thermal", 19};
   const auto task = parsers.parse(
       YAML::Load("{id: 42, type: capture_video, recording_seconds: 8}"), route);
   EXPECT_EQ(task.task_type, "capture");

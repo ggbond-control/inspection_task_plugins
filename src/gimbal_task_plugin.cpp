@@ -1,3 +1,5 @@
+#include "executors/business_task_config.hpp"
+
 #include <cmath>
 #include <deque>
 #include <iomanip>
@@ -73,16 +75,17 @@ PluginEventField event_field(std::string identifier, std::string name, std::stri
 }
 
 std::vector<PluginEventField> gimbal_event_fields(const Event& event, bool start) {
+  const auto& config = std::any_cast<const GimbalCommand&>(event.plugin_payload).config;
   std::vector<PluginEventField> fields{
       event_field("waypoint_id", "航点ID", "text", std::to_string(event.waypoint_id))};
   if (start) {
     fields.push_back(event_field("command_type", "控制类型", "enum",
-        event.gimbal_command_type.empty() ? "angle" : event.gimbal_command_type,
+        config.command_type.empty() ? "angle" : config.command_type,
         R"({"angle":"角度控制","dual_coordinate":"双坐标控制"})"));
   }
-  fields.push_back(event_field("pan", "水平角", "float", std::to_string(event.x),
+  fields.push_back(event_field("pan", "水平角", "float", std::to_string(config.pan_joint),
                                R"({"unit":"deg","unit_name":"度"})"));
-  fields.push_back(event_field("tilt", "俯仰角", "float", std::to_string(event.y),
+  fields.push_back(event_field("tilt", "俯仰角", "float", std::to_string(config.tilt_joint),
                                R"({"unit":"deg","unit_name":"度"})"));
   return fields;
 }
@@ -119,7 +122,12 @@ void GimbalTaskExecutor::initialize(TaskPluginContext& context) {
   load_parameters();
   initialize(node_->get_parameter("gimbal_action_name").as_string(), callback_group_);
   subscribe_odometry();
-  context.register_gimbal_pose_poll([this](const Event& event) { return poll_gimbal_pose(event); });
+  register_gimbal_config([this, &context](const auto& type, auto parser, auto options) {
+    if (options.execution.wait_for_readiness) {
+      options.execution.poll_readiness = [this](const Event& event) { return poll_gimbal_pose(event); };
+    }
+    context.register_config(type, std::move(parser), std::move(options));
+  });
   context.register_executor(*this);
 }
 
@@ -194,8 +202,8 @@ bool GimbalTaskExecutor::poll_gimbal_pose(const Event& event) {
     for (const auto& sample : gimbal_odometry_samples_) {
       const double age = std::chrono::duration<double>(checked_at - sample.received_at).count();
       const double stamp_age = (checked_ros_time - sample.stamp).seconds();
-      if (sample.received_at >= event.gimbal_pose_wait_started &&
-          sample.received_at <= event.gimbal_pose_wait_deadline &&
+      if (sample.received_at >= event.readiness_wait_started &&
+          sample.received_at <= event.readiness_wait_deadline &&
           age <= history_max_age_seconds &&
           stamp_age >= -0.1 && stamp_age <= history_max_age_seconds) {
         samples.push_back(sample);
@@ -245,13 +253,13 @@ bool GimbalTaskExecutor::poll_gimbal_pose(const Event& event) {
   }
 
   const auto now = std::chrono::steady_clock::now();
-  if (now < event.gimbal_pose_wait_deadline && samples.size() == gimbal_pose_window_size_ &&
+  if (now < event.readiness_wait_deadline && samples.size() == gimbal_pose_window_size_ &&
       max_position <= position_limit + rounding_tolerance &&
       max_yaw <= angle_limit + rounding_tolerance && max_pitch <= angle_limit + rounding_tolerance) {
     dispatch_gimbal_task(event, &samples.back());
     return true;
   }
-  if (now < event.gimbal_pose_wait_deadline) {
+  if (now < event.readiness_wait_deadline) {
     return false;
   }
 
@@ -277,6 +285,9 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
     const Event& requested_event, const GimbalOdometrySample* sample) {
   // Resolve only this attempt. Keep the stored route/event automatic for retries.
   Event event = requested_event;
+  auto& command = std::any_cast<GimbalCommand&>(event.plugin_payload);
+  auto& config = command.config;
+  const auto& pose = command.expected_robot_pose;
   if (!rclcpp::ok()) {
     return;
   }
@@ -292,7 +303,7 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
     return;
   }
 
-  const std::string command_type = event.gimbal_command_type.empty() ? "angle" : event.gimbal_command_type;
+  const std::string command_type = config.command_type.empty() ? "angle" : config.command_type;
   geometry_msgs::msg::Pose robot_pose;
   if (command_type == "dual_coordinate") {
     try {
@@ -303,17 +314,17 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
       const double stamp_age = (node_->now() - sample->stamp).seconds();
       robot_pose = sample->pose;
       geometry_msgs::msg::Point target;
-      target.x = event.target_x; target.y = event.target_y; target.z = event.target_z;
-      target = gimbal_target_in_world(target, event.target_frame_id, gimbal_map_relations_file_);
-      event.target_x = target.x; event.target_y = target.y; event.target_z = target.z;
-      event.target_frame_id = "world";
+      target.x = config.target_x; target.y = config.target_y; target.z = config.target_z;
+      target = gimbal_target_in_world(target, config.target_frame_id, gimbal_map_relations_file_);
+      config.target_x = target.x; config.target_y = target.y; config.target_z = target.z;
+      config.target_frame_id = "world";
       const double distance = std::hypot(target.x - robot_pose.position.x,
                                          target.y - robot_pose.position.y);
-      const bool automatic_focus = event.focus_mode == "manual" && event.manual_focus_position == 0;
+      const bool automatic_focus = config.focus_mode == "manual" && config.manual_focus_position == 0;
       if (automatic_focus) {
-        event.manual_focus_position = calibrated_manual_focus(
+        config.manual_focus_position = calibrated_manual_focus(
             ament_index_cpp::get_package_share_directory("inspection_task_hub") +
-                "/config/manual_focus_calibration.yaml", event.zoom_level, distance);
+                "/config/manual_focus_calibration.yaml", config.zoom_level, distance);
       }
       std::ostringstream audit;
       audit << std::setprecision(17) << (automatic_focus ? "[FOCUS_RESOLVE] " : "[GIMBAL_POSE] ")
@@ -322,10 +333,10 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
             << " stamp_nanosec=" << stamp.nanosec
             << " age_seconds=" << stamp_age << " frame=world child_frame=horizon"
             << " robot=(" << robot_pose.position.x << "," << robot_pose.position.y << "," << robot_pose.position.z
-            << ") target_source_frame=" << requested_event.target_frame_id
+            << ") target_source_frame=" << std::any_cast<const GimbalCommand&>(requested_event.plugin_payload).config.target_frame_id
             << " target_world=(" << target.x << "," << target.y << "," << target.z << ")"
-            << " distance_xy_m=" << distance << " zoom_level=" << event.zoom_level;
-      if (automatic_focus) audit << " focus_position=" << event.manual_focus_position;
+            << " distance_xy_m=" << distance << " zoom_level=" << config.zoom_level;
+      if (automatic_focus) audit << " focus_position=" << config.manual_focus_position;
       Event resolved = event;
       resolved.message = audit.str();
       gimbal_.record_event(resolved);
@@ -347,25 +358,25 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
   std::ostringstream frame_id;
   frame_id << std::setprecision(17) << "task_id=" << event.task_id
            << ";command_type=" << sanitize_frame_value(command_type)
-           << ";calibration_type=" << sanitize_frame_value(event.calibration_type)
-           << ";calibration_hint=" << sanitize_frame_value(event.calibration_hint)
-           << ";zoom_level=" << event.zoom_level;
-  if (!event.focus_mode.empty()) {
-    frame_id << ";focus_mode=" << sanitize_frame_value(event.focus_mode);
-    if (event.focus_mode == "manual") {
-      frame_id << ";manual_focus_position=" << event.manual_focus_position;
+           << ";calibration_type=" << sanitize_frame_value(config.calibration_type)
+           << ";calibration_hint=" << sanitize_frame_value(config.calibration_hint)
+           << ";zoom_level=" << config.zoom_level;
+  if (!config.focus_mode.empty()) {
+    frame_id << ";focus_mode=" << sanitize_frame_value(config.focus_mode);
+    if (config.focus_mode == "manual") {
+      frame_id << ";manual_focus_position=" << config.manual_focus_position;
     }
   }
-  if (!event.gimbal_control_source.empty()) {
-    frame_id << ";control_source=" << sanitize_frame_value(event.gimbal_control_source);
+  if (!command.control_source.empty()) {
+    frame_id << ";control_source=" << sanitize_frame_value(command.control_source);
   }
-  frame_id << ";expected_robot_x=" << event.expected_robot_x
-           << ";expected_robot_y=" << event.expected_robot_y
-           << ";expected_robot_z=" << event.expected_robot_z
-           << ";expected_robot_qx=" << event.expected_robot_qx
-           << ";expected_robot_qy=" << event.expected_robot_qy
-           << ";expected_robot_qz=" << event.expected_robot_qz
-           << ";expected_robot_qw=" << event.expected_robot_qw;
+  frame_id << ";expected_robot_x=" << pose.x
+           << ";expected_robot_y=" << pose.y
+           << ";expected_robot_z=" << pose.z
+           << ";expected_robot_qx=" << pose.qx
+           << ";expected_robot_qy=" << pose.qy
+           << ";expected_robot_qz=" << pose.qz
+           << ";expected_robot_qw=" << pose.qw;
 
   if (command_type == "dual_coordinate") {
     const auto stamp = static_cast<builtin_interfaces::msg::Time>(sample->stamp);
@@ -373,9 +384,9 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
                                    "robot_map_x", "robot_map_y", "robot_map_z",
                                    "robot_qx",    "robot_qy",    "robot_qz", "robot_qw",
                                    "mount_offset_x", "mount_offset_y", "mount_offset_z"};
-    point.positions = {event.target_x,
-                       event.target_y,
-                       event.target_z,
+    point.positions = {config.target_x,
+                       config.target_y,
+                       config.target_z,
                        robot_pose.position.x,
                        robot_pose.position.y,
                        robot_pose.position.z,
@@ -383,9 +394,9 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
                        robot_pose.orientation.y,
                        robot_pose.orientation.z,
                        robot_pose.orientation.w,
-                       event.gimbal_mount_offset_x,
-                       event.gimbal_mount_offset_y,
-                       event.gimbal_mount_offset_z};
+                       command.mount_offset[0],
+                       command.mount_offset[1],
+                       command.mount_offset[2]};
 
     frame_id << ";robot_pose_source=" << sanitize_frame_value(gimbal_odometry_topic_)
              << ";robot_pose_frame=world;robot_pose_child_frame=horizon"
@@ -396,14 +407,14 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
              << ";robot_z=" << robot_pose.position.z << ";robot_qx=" << robot_pose.orientation.x
              << ";robot_qy=" << robot_pose.orientation.y << ";robot_qz=" << robot_pose.orientation.z
              << ";robot_qw=" << robot_pose.orientation.w
-             << ";mount_offset_x=" << event.gimbal_mount_offset_x
-             << ";mount_offset_y=" << event.gimbal_mount_offset_y
-             << ";mount_offset_z=" << event.gimbal_mount_offset_z
-             << ";target_x=" << event.target_x << ";target_y=" << event.target_y
-             << ";target_z=" << event.target_z;
+             << ";mount_offset_x=" << command.mount_offset[0]
+             << ";mount_offset_y=" << command.mount_offset[1]
+             << ";mount_offset_z=" << command.mount_offset[2]
+             << ";target_x=" << config.target_x << ";target_y=" << config.target_y
+             << ";target_z=" << config.target_z;
   } else {
     goal.trajectory.joint_names = {"pan_joint", "tilt_joint"};
-    point.positions = {event.x, event.y};
+    point.positions = {config.pan_joint, config.tilt_joint};
   }
 
   goal.trajectory.header.frame_id = frame_id.str();
@@ -447,7 +458,8 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
         if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result &&
             result.result->error_code ==
                 control_msgs::action::FollowJointTrajectory::Result::SUCCESSFUL) {
-          gimbal_.update_joints(event.x, event.y, event.zoom_level);
+          const auto& config = std::any_cast<const GimbalCommand&>(event.plugin_payload).config;
+          gimbal_.update_joints(config.pan_joint, config.tilt_joint, config.zoom_level);
           publish_(event, "gimbal.complete", "云台控制完成", "info",
                    gimbal_event_fields(event, false));
           result_(event, true, "");
@@ -483,17 +495,17 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
       "Sent gimbal goal for task %u (type=%s, camera=%s, calibration_type=%s, calibration_hint=%s, zoom=%.3f)",
       event.task_id,
       command_type.c_str(),
-      event.camera_type.c_str(),
-      event.calibration_type.c_str(),
-      event.calibration_hint.c_str(),
-      event.zoom_level);
+      config.camera_type.c_str(),
+      config.calibration_type.c_str(),
+      config.calibration_hint.c_str(),
+      config.zoom_level);
   gimbal_.record_progress("gimbal_goal_dispatch_requested");
 }
 
 void GimbalTaskExecutor::on_execute_gimbal_setting(const Event& event) {
   using Service = rcl_interfaces::srv::SetParametersAtomically;
-  const auto& type = event.gimbal_setting_type;
-  const auto& setting = event.gimbal_setting;
+  const auto& type = event.task_type;
+  const auto& setting = std::any_cast<const GimbalSetting&>(event.plugin_payload);
   auto request = std::make_shared<Service::Request>();
   Json::Value applied(Json::objectValue);
   std::string name;

@@ -1,3 +1,5 @@
+#include "executors/business_task_config.hpp"
+
 #include <algorithm>
 #include <map>
 
@@ -31,7 +33,10 @@ class TriggerTaskPlugin final : public hub::ITaskPlugin, public hub::ITaskExecut
             name, rclcpp::ServicesQoS(), group_);
       }
     }
-    context.register_executor(*this);
+    register_trigger_alarm_config([&context](const auto& type, auto parser, auto options) {
+    context.register_config(type, std::move(parser), std::move(options));
+  });
+  context.register_executor(*this);
   }
 
   std::vector<hub::TaskExecutorRoute> routes() const override {

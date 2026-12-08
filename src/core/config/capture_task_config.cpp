@@ -1,3 +1,4 @@
+#include <iostream>
 #include "executors/media_task_config.hpp"
 
 #include "core/route/route_yaml_utils.hpp"
@@ -9,6 +10,7 @@ using route_yaml::route_boolean;
 
 namespace {
 struct CaptureTaskConfig {
+  bool use_camera_settings = false;
   bool configured = false;
   std::string mode = "photo";  // "video" or "photo"
   std::string camera_type = "visible";
@@ -26,6 +28,48 @@ CaptureTaskConfig& capture_config(TaskDef& task) {
 }
 }  // namespace
 
+CameraRouteDefaults camera_route_defaults(const RouteDef& route) {
+  const auto entry = route.plugin_config.find("gimbal_config");
+  return entry == route.plugin_config.end() ? CameraRouteDefaults{} :
+      std::any_cast<const CameraRouteDefaults&>(entry->second);
+}
+
+RouteConfigOptions camera_route_options() {
+  return {
+      [](const YAML::Node& node, RouteDef& route) {
+        if (!node) return;
+        CameraRouteDefaults defaults;
+        if (node["default_camera_type"]) defaults.camera_type = node["default_camera_type"].as<std::string>();
+        if (node["default_command_timeout_seconds"]) {
+          defaults.command_timeout_seconds = node["default_command_timeout_seconds"].as<uint32_t>();
+        }
+        if (node["default_timeout_seconds"]) {
+          defaults.command_timeout_seconds = node["default_timeout_seconds"].as<uint32_t>();
+        }
+        if (node["gimbal_mount_offset"]) {
+          std::cerr << "Warning: route.gimbal_config.gimbal_mount_offset is deprecated and ignored; "
+                    << "use the local device_calibration_file instead (route: " << route.source_path << ")"
+                    << std::endl;
+        }
+        route.plugin_config["gimbal_config"] = std::move(defaults);
+      },
+      [](const RouteDef& route) {
+        const auto defaults = camera_route_defaults(route);
+        YAML::Node node;
+        node["default_camera_type"] = defaults.camera_type;
+        node["default_command_timeout_seconds"] = defaults.command_timeout_seconds;
+        return node;
+      }};
+}
+
+bool uses_camera_settings(const TaskDef& task) {
+  if (const auto* capture = std::any_cast<CaptureTaskConfig>(&task.plugin_payload)) {
+    return capture->use_camera_settings;
+  }
+  const auto* algorithm = std::any_cast<AlgorithmTaskConfig>(&task.plugin_payload);
+  return algorithm && algorithm->use_camera_settings;
+}
+
 void parse_capture(TaskDef& task, const YAML::Node& node, const YAML::Node& data_node) {
   if (task.task_type != "capture" && !node["capture"]) return;
   auto& config = capture_config(task);
@@ -41,7 +85,7 @@ void parse_capture(TaskDef& task, const YAML::Node& node, const YAML::Node& data
       config.mode = capture_node["mode"].as<std::string>();
     }
     if (capture_node["use_camera_settings"]) {
-      task.use_camera_settings = route_boolean(capture_node["use_camera_settings"],
+      config.use_camera_settings = route_boolean(capture_node["use_camera_settings"],
           "capture.data.use_camera_settings");
     }
     if (capture_node["camera_type"]) {
@@ -108,17 +152,32 @@ void parse_capture_alias(TaskDef& task, const YAML::Node& node) {
 
 TaskConfigOptions capture_config_options() {
   TaskConfigOptions options;
-  options.phase = TaskConfigPhase::Capture;
+  options.phase = TaskConfigPhase::AfterCamera;
   options.consumes_data = true;
+  options.legacy_field = "capture";
+  options.execution.result_display_name = "Capture";
+  options.execution.event_type = "execute_capture_task";
+  options.execution.prepare_session = [](const TaskDef& task, bool start, Event& event) {
+    event.event_type = start ? "execute_capture_task" : "execute_multi_waypoint_capture";
+    event.message = (start ? "Multi-waypoint capture task " : "Multi-waypoint task ") +
+        std::to_string(task.task_id) + (start ? " started, will stop at waypoint " : " stopping at waypoint ") +
+        std::to_string(task.end_waypoint_id) + (start ? "" : " command=stop");
+    event.recording_seconds = 0;
+  };
+  options.execution.prepare = [](const TaskDef& task, const RouteDef&, const WaypointDef&, Event& event) {
+    event.message = "Execute capture task " + std::to_string(task.task_id);
+    event.qw = 1.0;
+  };
   options.retain_raw_config = false;
   options.apply_defaults = [](TaskDef& task, const RouteDef& route) {
     auto& config = capture_config(task);
-    config.camera_type = route.photo_defaults.camera_type;
-    config.command_timeout_seconds = route.photo_defaults.command_timeout_seconds;
+    const auto defaults = camera_route_defaults(route);
+    config.camera_type = defaults.camera_type;
+    config.command_timeout_seconds = defaults.command_timeout_seconds;
   };
   options.validate = [](const TaskDef& task) {
     const auto* config = std::any_cast<CaptureTaskConfig>(&task.plugin_payload);
-    if (task.use_camera_settings && config && config->mode != "photo") {
+    if (config && config->use_camera_settings && (task.multi_waypoint || config->mode != "photo")) {
       throw std::runtime_error("use_camera_settings requires a single-point photo or algorithm task");
     }
   };
@@ -136,7 +195,7 @@ TaskConfigOptions capture_config_options() {
       capture["focal_length"] = config.focal_length;
       capture["zoom_level"] = config.zoom_level;
       capture["command_timeout_seconds"] = config.command_timeout_seconds;
-      if (task.use_camera_settings) capture["use_camera_settings"] = true;
+      if (config.use_camera_settings) capture["use_camera_settings"] = true;
       node["data"] = capture;
     }
     return node;
@@ -149,7 +208,7 @@ TaskConfigOptions capture_config_options() {
     if (!task.multi_waypoint) {
       event.message += " mode=" + config->mode;
       event.timeout_seconds = config->command_timeout_seconds;
-      event.use_camera_settings = task.use_camera_settings;
+      event.use_camera_settings = config->use_camera_settings;
     }
     event.recording_seconds = config->recording_seconds;
     event.photo_count = config->photo_count;

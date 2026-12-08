@@ -76,6 +76,7 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
     return;
   }
 
+  const bool background = event.task_command_phase == TaskCommandPhase::Start;
   const auto& client = event.use_camera_settings ? camera_settings_capture_client_ : capture_action_client_;
   if (!client->wait_for_action_server(1s)) {
     const std::string reason = capture_action_name_ +
@@ -85,7 +86,7 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
                                  event.capture_mode == "video" ? "video.error" : "photo.error",
                                  event.capture_mode == "video" ? "录像失败" : "拍照失败",
                                  reason);
-    if (event.execution_id != 0) {
+    if (background) {
       hooks_.multi_waypoint.stopped(event.task_id, event.execution_id);
       hooks_.multi_waypoint.failed(event.task_id, reason, event.execution_id);
     } else {
@@ -120,10 +121,10 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
 
   auto send_goal_options = rclcpp_action::Client<CaptureMedia>::SendGoalOptions();
   send_goal_options.goal_response_callback =
-      [this, task_id = event.task_id, event](const GoalHandleCaptureMedia::SharedPtr& goal_handle) {
+      [this, task_id = event.task_id, event, background](const GoalHandleCaptureMedia::SharedPtr& goal_handle) {
         const auto& client = event.use_camera_settings ?
             camera_settings_capture_client_ : capture_action_client_;
-        if (event.execution_id != 0 &&
+        if (background &&
             !hooks_.multi_waypoint.is_current(task_id, event.execution_id)) {
           if (goal_handle) client->async_cancel_goal(goal_handle);
           return;
@@ -134,7 +135,7 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
                                        event.capture_mode == "video" ? "video.error" : "photo.error",
                                        event.capture_mode == "video" ? "录像失败" : "拍照失败",
                                        "Capture goal rejected");
-          if (event.execution_id != 0) {
+          if (background) {
             hooks_.multi_waypoint.stopped(task_id, event.execution_id);
             hooks_.multi_waypoint.failed(task_id, "Capture goal rejected", event.execution_id);
           } else {
@@ -157,10 +158,10 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
       };
 
   send_goal_options.result_callback =
-      [this, task_id = event.task_id, event](const GoalHandleCaptureMedia::WrappedResult& result) {
-        if (event.execution_id != 0)
+      [this, task_id = event.task_id, event, background](const GoalHandleCaptureMedia::WrappedResult& result) {
+        if (background)
           hooks_.capture_goals.erase_if(task_id, result.goal_id);
-        if (event.execution_id != 0 &&
+        if (background &&
             !hooks_.multi_waypoint.is_current(task_id, event.execution_id)) return;
         const bool multi_waypoint_capture = hooks_.capture_goals.is_multi_waypoint(task_id);
         hooks_.capture_goals.erase(task_id);
@@ -178,7 +179,7 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
           return;
         }
 
-        if (event.execution_id != 0) {
+        if (background) {
           if (result.code == rclcpp_action::ResultCode::CANCELED ||
               (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result && result.result->success)) {
             Event complete_event = event;

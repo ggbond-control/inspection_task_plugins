@@ -1,3 +1,4 @@
+#include "executors/media_task_config.hpp"
 #include "executors/algorithm_task_executor.hpp"
 
 #include <json/json.h>
@@ -284,7 +285,7 @@ void AlgorithmTaskExecutor::start_algorithm_mqtt_request(const Event& event, boo
   } else {
     std::string prepare_error;
     if (!prepare_single_image_algorithm_input(event, *task, &image_url, &prepare_error)) {
-      if (algorithm_deadline_expired(event.algorithm_deadline)) return;
+      if (algorithm_deadline_expired(event.task_deadline)) return;
       Event error = event;
       error.algorithm_name = algo_it->second;
       error.algorithm_error_code = "ALGORITHM_IMAGE_PREPARE_FAILED";
@@ -303,7 +304,7 @@ void AlgorithmTaskExecutor::start_algorithm_mqtt_request(const Event& event, boo
   session.algo_name = algo_it->second;
   session.waypoint_id = streaming ? 0 : event.waypoint_id;
   session.route_execution_id = event.route_execution_id;
-  session.deadline = event.algorithm_deadline;
+  session.deadline = event.task_deadline;
   inspection_interfaces::msg::AlgorithmCommand command;
   command.command = "start";
   command.request_id = session.request_id;
@@ -346,14 +347,14 @@ bool AlgorithmTaskExecutor::prepare_single_image_algorithm_input(
   using Seconds = std::chrono::duration<double>;
   const auto bounded_wait = [&event](Seconds limit) {
     return std::max(Seconds::zero(),
-                    std::min(limit, Seconds(event.algorithm_deadline - Clock::now())));
+                    std::min(limit, Seconds(event.task_deadline - Clock::now())));
   };
-  const auto& client = task.use_camera_settings ?
+  const auto& client = task_config::uses_camera_settings(task) ?
       capture_.client(true) : algorithm_capture_action_client_;
   if (!client->wait_for_action_server(bounded_wait(Seconds(2))) ||
-      algorithm_deadline_expired(event.algorithm_deadline)) {
+      algorithm_deadline_expired(event.task_deadline)) {
     *error = "ALGORITHM_CAPTURE_FAILED: " + capture_action_name_ +
-        (task.use_camera_settings ? "_with_camera_settings" : "") + " action server unavailable";
+        (task_config::uses_camera_settings(task) ? "_with_camera_settings" : "") + " action server unavailable";
     return false;
   }
 
@@ -415,7 +416,7 @@ bool AlgorithmTaskExecutor::prepare_single_image_algorithm_input(
       task, "upload_timeout_seconds", algorithm_media_upload_timeout_seconds_);
   if (!algorithm_media_upload_client_ ||
       !algorithm_media_upload_client_->wait_for_service(bounded_wait(Seconds(2))) ||
-      algorithm_deadline_expired(event.algorithm_deadline)) {
+      algorithm_deadline_expired(event.task_deadline)) {
     *error = "ALGORITHM_IMAGE_UPLOAD_FAILED: media upload service unavailable";
     return false;
   }
@@ -525,6 +526,7 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
   Event event;
   event.task_id = session.task_id;
   event.execution_id = session.execution_id;
+  event.task_deadline = session.deadline;
   event.route_execution_id = session.route_execution_id;
   event.algorithm_name = session.algo_name;
   event.algorithm_request_id = session.request_id;

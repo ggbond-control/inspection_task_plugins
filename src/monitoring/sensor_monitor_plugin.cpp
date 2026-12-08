@@ -402,7 +402,17 @@ class SensorMonitorPlugin final : public ITaskPlugin {
     for (const auto* type : {"thermal_alarm", "infrared_alarm"}) {
       context.register_config(type, task_config::parse_thermal, task_config::thermal_config_options());
     }
-    context.register_route_validator(task_config::validate_thermal_task_overlaps);
+    context.register_route_validator([](const RouteDef& route) {
+      for (const auto& waypoint : route.waypoints) {
+        for (const auto& task : waypoint.tasks) {
+          if (task.task_capabilities().uses_standard_alarm_events) {
+            RCLCPP_INFO(rclcpp::get_logger("RouteManager"),
+                        "解析报警检测任务: type=%s", task.task_type.c_str());
+          }
+        }
+      }
+      task_config::validate_thermal_task_overlaps(route);
+    });
 
     auto acoustic = std::make_shared<AcousticMonitor>(context, context.sensor_alarm_hooks());
     MonitorOptions options;
