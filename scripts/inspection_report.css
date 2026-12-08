@@ -1,0 +1,39 @@
+@page {
+  size: A4;
+  margin: 16mm 15mm 18mm;
+  font-family: "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif;
+  @bottom-center {
+    content: "第 " counter(page) " / " counter(pages) " 页";
+    font-size: 9pt;
+    color: #64748b;
+  }
+}
+html {
+  font-family: "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif;
+  font-size: 10pt;
+  line-height: 1.55;
+  color: #182230;
+  overflow-wrap: anywhere;
+}
+h1 { font-size: 22pt; margin: 0 0 6mm; color: #163b58; }
+h2 { font-size: 13pt; margin: 6mm 0 3mm; color: #163b58; }
+h1, h2, h3 { break-after: avoid; }
+p, ul { margin: 2mm 0; }
+ul { break-inside: avoid; }
+table { width: 100%; border-collapse: collapse; margin: 2mm 0 4mm; font-size: 8.5pt; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th, td { border: 0.2mm solid #cbd5e1; padding: 1.5mm 2mm; vertical-align: top; }
+th { background: #eaf0f5; text-align: left; }
+td:first-child { min-width: 20mm; }
+.task-records { table-layout: fixed; }
+.task-records th { box-sizing: border-box; }
+.task-records th:nth-child(1) { width: 23%; }
+.task-records th:nth-child(2) { width: 21%; }
+.task-records th:nth-child(3) { width: 9%; }
+.task-records th:nth-child(4) { width: 47%; }
+code, pre { font-family: monospace; font-size: 8.5pt; white-space: pre-wrap; }
+a { color: #245b82; }
+img { display: block; max-width: 100%; max-height: 65mm; width: auto; height: auto; margin: 2mm auto; }
+.event-record { border: 0.2mm solid #cbd5e1; padding: 3mm; margin: 0 0 4mm; break-inside: avoid; font-size: 9pt; }
+.event-field { margin: 1mm 0; }

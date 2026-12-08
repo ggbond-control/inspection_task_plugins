@@ -11,6 +11,20 @@ source install/local_setup.bash
 colcon test --packages-select inspection_task_hub inspection_task_plugins --return-code-on-test-failure
 ```
 
+## 平台输出
+
+节点默认自动发现并加载所有 `IPlatformSink` 插件。用节点参数 `platform_sinks` 指定启用的类名，设为 `[none]` 关闭全部输出。动作和传感器插件仍按原方式加载。
+
+| 类名 | 输出 |
+| --- | --- |
+| `inspection_task_plugins/PlatformEvents` | `/platform/action_events` |
+| `inspection_task_plugins/InspectionReport` | 本地巡检报告、媒体和事件记录 |
+| `inspection_task_plugins/EnergyUsage` | 路线和导航段能耗 JSONL、运行中 checkpoint |
+
+例如，仅启用本地报告可设置 `platform_sinks: [inspection_task_plugins/InspectionReport]`。现有报告和能耗参数由各自插件声明。客户端可通过 `python3 scripts/fetch_inspection_reports.py` 拉取报告并在本机生成 PDF。
+
+实现新输出时，继承 `plugins/platform_sink.hpp` 中的 `IPlatformSink`，在 `plugins.xml` 中注册，并链接 `inspection_task_hub::task_hub_plugin_api`。
+
 ## 路线配置
 
 以下任务可放入现有路线的 `route.waypoints[].tasks`。

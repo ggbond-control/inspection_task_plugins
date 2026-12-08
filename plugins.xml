@@ -29,4 +29,13 @@
   <class name="inspection_task_plugins/MediaTasks" type="inspection_task_plugins::MediaTasksPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Execute capture tasks and algorithm sessions, including alarm snapshots.</description>
   </class>
+  <class name="inspection_task_plugins/PlatformEvents" type="inspection_task_plugins::PlatformEventsSink" base_class_type="inspection_task_hub::IPlatformSink">
+    <description>Publish the standard platform action and alarm topic.</description>
+  </class>
+  <class name="inspection_task_plugins/InspectionReport" type="inspection_task_plugins::InspectionReportSink" base_class_type="inspection_task_hub::IPlatformSink">
+    <description>Write local inspection reports and collect media.</description>
+  </class>
+  <class name="inspection_task_plugins/EnergyUsage" type="inspection_task_plugins::EnergyUsageSink" base_class_type="inspection_task_hub::IPlatformSink">
+    <description>Record route and navigation energy statistics.</description>
+  </class>
 </library>

@@ -51,6 +51,11 @@ add_library(inspection_task_plugins SHARED
   src/monitoring/thermal_camera_monitor.cpp
   src/monitoring/thermal_camera_status.cpp
   src/monitoring/thermal_camera_properties.cpp
+  src/platform/platform_sinks.cpp
+  src/platform/energy_usage_recorder.cpp
+  src/platform/inspection_report_manager.cpp
+  src/platform/platform_action_event_publisher.cpp
+  src/platform/platform_event_adapter.cpp
 )
 target_include_directories(inspection_task_plugins PRIVATE include)
 ament_target_dependencies(inspection_task_plugins pluginlib rclcpp rclcpp_action rcl_interfaces std_msgs std_srvs diagnostic_msgs inspection_interfaces geometry_msgs nav_msgs control_msgs ament_index_cpp)
@@ -62,6 +67,9 @@ target_link_libraries(inspection_task_plugins
 )
 pluginlib_export_plugin_description_file(inspection_task_hub plugins.xml)
 install(TARGETS inspection_task_plugins LIBRARY DESTINATION lib)
+
+install(PROGRAMS scripts/fetch_inspection_reports.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
@@ -95,6 +103,20 @@ if(BUILD_TESTING)
     ENVIRONMENT "ROS_DOMAIN_ID=177;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;RMW_IMPLEMENTATION=rmw_fastrtps_cpp")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()
+  ament_add_gtest(inspection_report_manager_test test/inspection_report_manager_test.cpp)
+  target_include_directories(inspection_report_manager_test PRIVATE include)
+  target_link_libraries(inspection_report_manager_test inspection_task_plugins
+    inspection_task_hub::task_hub_plugin_api JsonCpp::JsonCpp)
+  add_executable(energy_usage_recorder_test test/energy_usage_recorder_test.cpp)
+  target_include_directories(energy_usage_recorder_test PRIVATE include)
+  target_link_libraries(energy_usage_recorder_test inspection_task_plugins inspection_task_hub::task_hub_plugin_api)
+  add_test(NAME energy_usage_recorder_test COMMAND energy_usage_recorder_test)
+  add_test(NAME fetch_inspection_reports_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/fetch_inspection_reports_test.py)
+  set_tests_properties(fetch_inspection_reports_test PROPERTIES TIMEOUT 30)
+  add_test(NAME fetch_inspection_reports_pdf_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/fetch_inspection_reports_pdf_test.py)
+  set_tests_properties(fetch_inspection_reports_pdf_test PROPERTIES TIMEOUT 60)
   get_filename_component(task_hub_prefix "${inspection_task_hub_DIR}/../../.." ABSOLUTE)
   foreach(task_test IN ITEMS set_mode_task_test set_speed_limit_task_test set_gait_task_test
       manual_focus_calibration_test device_calibration_test)
@@ -123,6 +145,9 @@ if(BUILD_TESTING)
   target_link_libraries(call_num_algo_task_test inspection_task_plugins inspection_task_hub::task_hub_core)
   add_test(NAME call_num_algo_task_test COMMAND call_num_algo_task_test)
   set(task_hub_node "${task_hub_prefix}/lib/inspection_task_hub/task_hub_node")
+  add_test(NAME platform_sink_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/platform_sink_chain_test.py "${task_hub_node}")
+  set_tests_properties(platform_sink_chain_test PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
   ament_add_gtest(algorithm_result_media_manager_test test/algorithm_result_media_manager_test.cpp)
   target_include_directories(algorithm_result_media_manager_test PRIVATE include)
   target_link_libraries(algorithm_result_media_manager_test inspection_task_plugins)
