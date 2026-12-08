@@ -1,0 +1,556 @@
+#include <cmath>
+#include <deque>
+#include <iomanip>
+
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <control_msgs/action/follow_joint_trajectory.hpp>
+#include <json/json.h>
+#include <nav_msgs/msg/odometry.hpp>
+#include <pluginlib/class_list_macros.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <rcl_interfaces/srv/set_parameters_atomically.hpp>
+
+#include "core/model/manual_focus_calibration.hpp"
+#include "executors/gimbal_pose_resolver.hpp"
+#include "app/action_goal_utils.hpp"
+#include "plugins/task_plugin.hpp"
+
+namespace inspection_task_plugins {
+using namespace inspection_task_hub;
+using namespace std::chrono_literals;
+
+class GimbalTaskExecutor final : public ITaskExecutor, public ITaskPlugin {
+ public:
+  std::vector<TaskExecutorRoute> routes() const override;
+  void execute(const Event& event, ExecutorContext& context) override;
+  void initialize(TaskPluginContext& context) override;
+
+ private:
+  void load_parameters();
+  void initialize(const std::string& gimbal_action_name, const rclcpp::CallbackGroup::SharedPtr& group);
+  void subscribe_odometry();
+  bool poll_gimbal_pose(const Event& event);
+  using FollowJointTrajectory = control_msgs::action::FollowJointTrajectory;
+  using GoalHandleFollowJointTrajectory = rclcpp_action::ClientGoalHandle<FollowJointTrajectory>;
+  rclcpp::Node* node_ = nullptr;
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
+  TaskPluginContext::LogEvent log_;
+  TaskPluginContext::ActionEvent publish_;
+  TaskPluginContext::ErrorEvent error_;
+  TaskPluginContext::TaskResult result_;
+  TaskPluginContext::ActiveGoalHooks goals_;
+  TaskPluginContext::GimbalHooks gimbal_;
+  std::mutex action_future_mutex_;
+  std::vector<std::shared_future<GoalHandleFollowJointTrajectory::SharedPtr>> gimbal_goal_futures_;
+  rclcpp_action::Client<FollowJointTrajectory>::SharedPtr gimbal_action_client_;
+  rclcpp::Client<rcl_interfaces::srv::SetParametersAtomically>::SharedPtr gimbal_settings_client_;
+  std::string gimbal_odometry_topic_;
+  double gimbal_odometry_timeout_seconds_{1.0};
+  std::string gimbal_map_relations_file_;
+  std::mutex gimbal_odometry_mutex_;
+  struct GimbalOdometrySample {
+    geometry_msgs::msg::Pose pose;
+    rclcpp::Time stamp;
+    std::chrono::steady_clock::time_point received_at;
+  };
+  static constexpr size_t gimbal_pose_window_size_ = 10;
+  std::deque<GimbalOdometrySample> gimbal_odometry_samples_;
+  std::string gimbal_odometry_error_ = "no gimbal odometry received";
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr gimbal_odometry_sub_;
+
+  void on_gimbal_odometry(const nav_msgs::msg::Odometry& odometry);
+  void dispatch_gimbal_task(const Event& event, const GimbalOdometrySample* sample);
+  void on_execute_gimbal_task(const Event& event);
+  void on_execute_gimbal_setting(const Event& event);
+};
+
+namespace {
+
+PluginEventField event_field(std::string identifier, std::string name, std::string type,
+                             std::string value, std::string specs = {}) {
+  return {std::move(identifier), std::move(name), std::move(type), std::move(value), std::move(specs)};
+}
+
+std::vector<PluginEventField> gimbal_event_fields(const Event& event, bool start) {
+  std::vector<PluginEventField> fields{
+      event_field("waypoint_id", "航点ID", "text", std::to_string(event.waypoint_id))};
+  if (start) {
+    fields.push_back(event_field("command_type", "控制类型", "enum",
+        event.gimbal_command_type.empty() ? "angle" : event.gimbal_command_type,
+        R"({"angle":"角度控制","dual_coordinate":"双坐标控制"})"));
+  }
+  fields.push_back(event_field("pan", "水平角", "float", std::to_string(event.x),
+                               R"({"unit":"deg","unit_name":"度"})"));
+  fields.push_back(event_field("tilt", "俯仰角", "float", std::to_string(event.y),
+                               R"({"unit":"deg","unit_name":"度"})"));
+  return fields;
+}
+
+std::string sanitize_frame_value(const std::string& value) {
+  std::string out = value;
+  std::replace(out.begin(), out.end(), ';', '_');
+  return out;
+}
+
+}  // namespace
+
+std::vector<TaskExecutorRoute> GimbalTaskExecutor::routes() const {
+  return {{"gimbal", "execute_gimbal_task"},
+          {"set_gimbal_fill_light", "execute_gimbal_setting"},
+          {"set_gimbal_brightness", "execute_gimbal_setting"},
+          {"set_gimbal_iris", "execute_gimbal_setting"}};
+}
+
+void GimbalTaskExecutor::execute(const Event& event, ExecutorContext&) {
+  if (event.event_type == "execute_gimbal_task") on_execute_gimbal_task(event);
+  else if (event.event_type == "execute_gimbal_setting") on_execute_gimbal_setting(event);
+}
+
+void GimbalTaskExecutor::initialize(TaskPluginContext& context) {
+  node_ = &context.node();
+  log_ = context.log_event_callback();
+  publish_ = context.action_event_callback();
+  error_ = context.error_event_callback();
+  result_ = context.task_result_callback();
+  goals_ = context.active_goal_hooks();
+  gimbal_ = context.gimbal_hooks();
+  callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+  load_parameters();
+  initialize(node_->get_parameter("gimbal_action_name").as_string(), callback_group_);
+  subscribe_odometry();
+  context.register_gimbal_pose_poll([this](const Event& event) { return poll_gimbal_pose(event); });
+  context.register_executor(*this);
+}
+
+void GimbalTaskExecutor::load_parameters() {
+  gimbal_odometry_topic_ = node_->get_parameter("gimbal_odometry_topic").as_string();
+  gimbal_odometry_timeout_seconds_ = node_->get_parameter("gimbal_odometry_timeout_seconds").as_double();
+  gimbal_map_relations_file_ = node_->get_parameter("gimbal_map_relations_file").as_string();
+  if (gimbal_odometry_topic_.empty() || !std::isfinite(gimbal_odometry_timeout_seconds_) ||
+      gimbal_odometry_timeout_seconds_ <= 0.0) {
+    throw std::invalid_argument("gimbal odometry requires a topic and a finite positive timeout");
+  }
+}
+
+void GimbalTaskExecutor::initialize(
+    const std::string& gimbal_action_name, const rclcpp::CallbackGroup::SharedPtr& group) {
+  gimbal_action_client_ = rclcpp_action::create_client<control_msgs::action::FollowJointTrajectory>(
+      node_, gimbal_action_name);
+  gimbal_settings_client_ = node_->create_client<rcl_interfaces::srv::SetParametersAtomically>(
+      "/gimbal/set_camera_settings", rclcpp::ServicesQoS(), group);
+
+}
+
+void GimbalTaskExecutor::subscribe_odometry() {
+  gimbal_odometry_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
+      gimbal_odometry_topic_, rclcpp::QoS(rclcpp::KeepLast(gimbal_pose_window_size_)).best_effort(),
+      [this](const nav_msgs::msg::Odometry::SharedPtr msg) { on_gimbal_odometry(*msg); });
+}
+
+void GimbalTaskExecutor::on_gimbal_odometry(const nav_msgs::msg::Odometry& odometry) {
+  const auto received_at = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(gimbal_odometry_mutex_);
+  try {
+    const auto ros_now = node_->now();
+    const rclcpp::Time stamp(odometry.header.stamp, ros_now.get_clock_type());
+    const auto pose = validated_gimbal_pose(
+        odometry, 0.0, (ros_now - stamp).seconds(), gimbal_odometry_timeout_seconds_);
+    if (!gimbal_odometry_samples_.empty()) {
+      const auto& previous = gimbal_odometry_samples_.back();
+      const double gap = std::chrono::duration<double>(received_at - previous.received_at).count();
+      if (gap > gimbal_odometry_timeout_seconds_ ||
+          (stamp - previous.stamp).seconds() > gimbal_odometry_timeout_seconds_) {
+        gimbal_odometry_samples_.clear();
+      } else if (stamp <= previous.stamp) {
+        throw std::runtime_error("gimbal odometry timestamps must increase");
+      }
+    }
+    gimbal_odometry_samples_.push_back({pose, stamp, received_at});
+    if (gimbal_odometry_samples_.size() > gimbal_pose_window_size_) {
+      gimbal_odometry_samples_.pop_front();
+    }
+    gimbal_odometry_error_.clear();
+  } catch (const std::exception& error) {
+    gimbal_odometry_samples_.clear();
+    gimbal_odometry_error_ = error.what();
+  }
+}
+
+bool GimbalTaskExecutor::poll_gimbal_pose(const Event& event) {
+  if (!gimbal_.dispatch_allowed()) {
+    return false;
+  }
+
+  constexpr double history_max_age_seconds = 1.5;
+  std::vector<GimbalOdometrySample> samples;
+  std::string rejection;
+  {
+    std::lock_guard<std::mutex> lock(gimbal_odometry_mutex_);
+    // A receive callback can run just before the route thread takes this lock.
+    const auto checked_at = std::chrono::steady_clock::now();
+    const auto checked_ros_time = node_->now();
+    rejection = gimbal_odometry_error_;
+    for (const auto& sample : gimbal_odometry_samples_) {
+      const double age = std::chrono::duration<double>(checked_at - sample.received_at).count();
+      const double stamp_age = (checked_ros_time - sample.stamp).seconds();
+      if (sample.received_at >= event.gimbal_pose_wait_started &&
+          sample.received_at <= event.gimbal_pose_wait_deadline &&
+          age <= history_max_age_seconds &&
+          stamp_age >= -0.1 && stamp_age <= history_max_age_seconds) {
+        samples.push_back(sample);
+      } else {
+        samples.clear();
+      }
+    }
+    // Older samples establish stability. Only the pose sent to the gimbal must still be fresh.
+    if (!samples.empty()) {
+      const auto& latest = samples.back();
+      const double age = std::chrono::duration<double>(checked_at - latest.received_at).count();
+      const double stamp_age = (checked_ros_time - latest.stamp).seconds();
+      if (age > gimbal_odometry_timeout_seconds_ || stamp_age > gimbal_odometry_timeout_seconds_) {
+        samples.clear();
+      }
+    }
+    if (samples.empty() && !gimbal_odometry_samples_.empty()) {
+      rejection = "no fresh gimbal odometry received for this attempt";
+    }
+  }
+
+  constexpr double pi = 3.14159265358979323846;
+  constexpr double angle_limit = 3.0 * pi / 180.0;
+  constexpr double position_limit = 0.03;
+  constexpr double rounding_tolerance = 1e-12;
+  double max_position = 0.0;
+  double max_yaw = 0.0;
+  double max_pitch = 0.0;
+  // These quaternions are normalized by validated_gimbal_pose.
+  const auto yaw_pitch = [](const auto& q) {
+    return std::pair{
+        std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)),
+        std::asin(std::clamp(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0))};
+  };
+  for (size_t i = 0; i < samples.size(); ++i) {
+    const auto& first = samples[i].pose;
+    const auto [first_yaw, first_pitch] = yaw_pitch(first.orientation);
+    for (size_t j = i + 1; j < samples.size(); ++j) {
+      const auto& second = samples[j].pose;
+      const auto [second_yaw, second_pitch] = yaw_pitch(second.orientation);
+      max_position = std::max(max_position, std::hypot(
+          first.position.x - second.position.x, first.position.y - second.position.y,
+          first.position.z - second.position.z));
+      max_yaw = std::max(max_yaw, std::abs(std::remainder(first_yaw - second_yaw, 2.0 * pi)));
+      max_pitch = std::max(max_pitch, std::abs(first_pitch - second_pitch));
+    }
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now < event.gimbal_pose_wait_deadline && samples.size() == gimbal_pose_window_size_ &&
+      max_position <= position_limit + rounding_tolerance &&
+      max_yaw <= angle_limit + rounding_tolerance && max_pitch <= angle_limit + rounding_tolerance) {
+    dispatch_gimbal_task(event, &samples.back());
+    return true;
+  }
+  if (now < event.gimbal_pose_wait_deadline) {
+    return false;
+  }
+
+  std::ostringstream message;
+  message << "gimbal odometry did not stabilize (" << gimbal_odometry_topic_ << ")"
+          << ": valid_frames=" << samples.size() << "/" << gimbal_pose_window_size_
+          << ", max_position_m=" << max_position << ", max_yaw_deg=" << max_yaw * 180.0 / pi
+          << ", max_pitch_deg=" << max_pitch * 180.0 / pi;
+  if (!rejection.empty()) {
+    message << ", " << rejection;
+  }
+  RCLCPP_WARN(node_->get_logger(), "%s", message.str().c_str());
+  error_(event, "gimbal.error", "云台控制失败", message.str());
+  result_(event, false, message.str());
+  return true;
+}
+
+void GimbalTaskExecutor::on_execute_gimbal_task(const Event& requested_event) {
+  dispatch_gimbal_task(requested_event, nullptr);
+}
+
+void GimbalTaskExecutor::dispatch_gimbal_task(
+    const Event& requested_event, const GimbalOdometrySample* sample) {
+  // Resolve only this attempt. Keep the stored route/event automatic for retries.
+  Event event = requested_event;
+  if (!rclcpp::ok()) {
+    return;
+  }
+
+  const bool server_ready = sample ? gimbal_action_client_->action_server_is_ready() :
+      gimbal_action_client_->wait_for_action_server(1s);
+  if (!server_ready) {
+    log_("ACTION_RX", "FollowJointTrajectory event: server_unavailable task_id=" + std::to_string(event.task_id));
+    error_(event, "gimbal.error", "云台控制失败",
+                                 "follow_joint_trajectory action server unavailable");
+    result_(
+        event, false, "follow_joint_trajectory action server unavailable");
+    return;
+  }
+
+  const std::string command_type = event.gimbal_command_type.empty() ? "angle" : event.gimbal_command_type;
+  geometry_msgs::msg::Pose robot_pose;
+  if (command_type == "dual_coordinate") {
+    try {
+      if (!sample) {
+        throw std::runtime_error("no stable gimbal odometry window");
+      }
+      const auto stamp = static_cast<builtin_interfaces::msg::Time>(sample->stamp);
+      const double stamp_age = (node_->now() - sample->stamp).seconds();
+      robot_pose = sample->pose;
+      geometry_msgs::msg::Point target;
+      target.x = event.target_x; target.y = event.target_y; target.z = event.target_z;
+      target = gimbal_target_in_world(target, event.target_frame_id, gimbal_map_relations_file_);
+      event.target_x = target.x; event.target_y = target.y; event.target_z = target.z;
+      event.target_frame_id = "world";
+      const double distance = std::hypot(target.x - robot_pose.position.x,
+                                         target.y - robot_pose.position.y);
+      const bool automatic_focus = event.focus_mode == "manual" && event.manual_focus_position == 0;
+      if (automatic_focus) {
+        event.manual_focus_position = calibrated_manual_focus(
+            ament_index_cpp::get_package_share_directory("inspection_task_hub") +
+                "/config/manual_focus_calibration.yaml", event.zoom_level, distance);
+      }
+      std::ostringstream audit;
+      audit << std::setprecision(17) << (automatic_focus ? "[FOCUS_RESOLVE] " : "[GIMBAL_POSE] ")
+            << "task_id=" << event.task_id << " source=" << gimbal_odometry_topic_
+            << " stamp_sec=" << stamp.sec
+            << " stamp_nanosec=" << stamp.nanosec
+            << " age_seconds=" << stamp_age << " frame=world child_frame=horizon"
+            << " robot=(" << robot_pose.position.x << "," << robot_pose.position.y << "," << robot_pose.position.z
+            << ") target_source_frame=" << requested_event.target_frame_id
+            << " target_world=(" << target.x << "," << target.y << "," << target.z << ")"
+            << " distance_xy_m=" << distance << " zoom_level=" << event.zoom_level;
+      if (automatic_focus) audit << " focus_position=" << event.manual_focus_position;
+      Event resolved = event;
+      resolved.message = audit.str();
+      gimbal_.record_event(resolved);
+    } catch (const std::exception& error) {
+      const std::string message = "gimbal pose/focus resolution failed (" +
+          gimbal_odometry_topic_ + "): " + error.what();
+      RCLCPP_ERROR(node_->get_logger(), "%s", message.c_str());
+      log_("ACTION_RX", "FollowJointTrajectory event: " + message);
+      error_(event, "gimbal.error", "云台控制失败", message);
+      result_(event, false, message);
+      return;
+    }
+  }
+
+  FollowJointTrajectory::Goal goal;
+  goal.trajectory.header.stamp = node_->now();
+  trajectory_msgs::msg::JointTrajectoryPoint point;
+
+  std::ostringstream frame_id;
+  frame_id << std::setprecision(17) << "task_id=" << event.task_id
+           << ";command_type=" << sanitize_frame_value(command_type)
+           << ";calibration_type=" << sanitize_frame_value(event.calibration_type)
+           << ";calibration_hint=" << sanitize_frame_value(event.calibration_hint)
+           << ";zoom_level=" << event.zoom_level;
+  if (!event.focus_mode.empty()) {
+    frame_id << ";focus_mode=" << sanitize_frame_value(event.focus_mode);
+    if (event.focus_mode == "manual") {
+      frame_id << ";manual_focus_position=" << event.manual_focus_position;
+    }
+  }
+  if (!event.gimbal_control_source.empty()) {
+    frame_id << ";control_source=" << sanitize_frame_value(event.gimbal_control_source);
+  }
+  frame_id << ";expected_robot_x=" << event.expected_robot_x
+           << ";expected_robot_y=" << event.expected_robot_y
+           << ";expected_robot_z=" << event.expected_robot_z
+           << ";expected_robot_qx=" << event.expected_robot_qx
+           << ";expected_robot_qy=" << event.expected_robot_qy
+           << ";expected_robot_qz=" << event.expected_robot_qz
+           << ";expected_robot_qw=" << event.expected_robot_qw;
+
+  if (command_type == "dual_coordinate") {
+    const auto stamp = static_cast<builtin_interfaces::msg::Time>(sample->stamp);
+    goal.trajectory.joint_names = {"target_map_x", "target_map_y", "target_map_z",
+                                   "robot_map_x", "robot_map_y", "robot_map_z",
+                                   "robot_qx",    "robot_qy",    "robot_qz", "robot_qw",
+                                   "mount_offset_x", "mount_offset_y", "mount_offset_z"};
+    point.positions = {event.target_x,
+                       event.target_y,
+                       event.target_z,
+                       robot_pose.position.x,
+                       robot_pose.position.y,
+                       robot_pose.position.z,
+                       robot_pose.orientation.x,
+                       robot_pose.orientation.y,
+                       robot_pose.orientation.z,
+                       robot_pose.orientation.w,
+                       event.gimbal_mount_offset_x,
+                       event.gimbal_mount_offset_y,
+                       event.gimbal_mount_offset_z};
+
+    frame_id << ";robot_pose_source=" << sanitize_frame_value(gimbal_odometry_topic_)
+             << ";robot_pose_frame=world;robot_pose_child_frame=horizon"
+             << ";robot_pose_stamp_sec=" << stamp.sec
+             << ";robot_pose_stamp_nanosec=" << stamp.nanosec
+             << ";target_frame_id=world"
+             << ";robot_x=" << robot_pose.position.x << ";robot_y=" << robot_pose.position.y
+             << ";robot_z=" << robot_pose.position.z << ";robot_qx=" << robot_pose.orientation.x
+             << ";robot_qy=" << robot_pose.orientation.y << ";robot_qz=" << robot_pose.orientation.z
+             << ";robot_qw=" << robot_pose.orientation.w
+             << ";mount_offset_x=" << event.gimbal_mount_offset_x
+             << ";mount_offset_y=" << event.gimbal_mount_offset_y
+             << ";mount_offset_z=" << event.gimbal_mount_offset_z
+             << ";target_x=" << event.target_x << ";target_y=" << event.target_y
+             << ";target_z=" << event.target_z;
+  } else {
+    goal.trajectory.joint_names = {"pan_joint", "tilt_joint"};
+    point.positions = {event.x, event.y};
+  }
+
+  goal.trajectory.header.frame_id = frame_id.str();
+  point.time_from_start.sec = static_cast<int32_t>(std::max<uint32_t>(1U, event.timeout_seconds));
+  goal.trajectory.points.push_back(point);
+  log_("ACTION_TX", "FollowJointTrajectory goal: task_id=" + std::to_string(event.task_id) + ", command_type=" + command_type +
+          ", frame_id=" + goal.trajectory.header.frame_id +
+          ", timeout_sec=" + std::to_string(point.time_from_start.sec));
+  publish_(event, "gimbal.start", "云台控制开始", "info",
+      gimbal_event_fields(event, true));
+
+  auto send_goal_options = rclcpp_action::Client<FollowJointTrajectory>::SendGoalOptions();
+  send_goal_options.goal_response_callback =
+      [this, task_id = event.task_id, event](const GoalHandleFollowJointTrajectory::SharedPtr& goal_handle) {
+        if (!goal_handle) {
+          log_("ACTION_RX", "FollowJointTrajectory event: goal_response task_id=" + std::to_string(task_id) + ", accepted=false");
+          error_(event, "gimbal.error", "云台控制失败",
+                                       "Gimbal trajectory goal rejected");
+          result_(event, false, "Gimbal trajectory goal rejected");
+          gimbal_.record_progress("gimbal_goal_rejected");
+          return;
+        }
+        log_("ACTION_RX", "FollowJointTrajectory event: goal_response task_id=" + std::to_string(task_id) + ", accepted=true");
+        goals_.started(task_id, "gimbal", [client = gimbal_action_client_, goal_handle](auto timeout) {
+          return client->async_cancel_goal(goal_handle).wait_for(timeout) == std::future_status::ready;
+        });
+        gimbal_.record_progress("gimbal_goal_sent");
+      };
+
+  send_goal_options.result_callback =
+      [this, task_id = event.task_id, event](const GoalHandleFollowJointTrajectory::WrappedResult& result) {
+        log_("ACTION_RX", "FollowJointTrajectory event: result task_id=" + std::to_string(task_id) +
+                ", code=" + std::string(result_code_to_cstr(result.code)) +
+                ", error_code=" + std::to_string(result.result ? result.result->error_code : -1));
+
+        if (goals_.finished(task_id, result.code == rclcpp_action::ResultCode::CANCELED)) {
+          gimbal_.record_progress("gimbal_goal_cancelled_for_pause");
+          return;
+        }
+
+        if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result &&
+            result.result->error_code ==
+                control_msgs::action::FollowJointTrajectory::Result::SUCCESSFUL) {
+          gimbal_.update_joints(event.x, event.y, event.zoom_level);
+          publish_(event, "gimbal.complete", "云台控制完成", "info",
+                   gimbal_event_fields(event, false));
+          result_(event, true, "");
+          gimbal_.record_progress("gimbal_task_success");
+          return;
+        }
+
+        std::string error = "FollowJointTrajectory failed";
+        if (result.result) {
+          error += ", error_code=" + std::to_string(result.result->error_code);
+          if (!result.result->error_string.empty()) {
+            error += ", error_string=" + result.result->error_string;
+          }
+        }
+        error_(event, "gimbal.error", "云台控制失败", error);
+        result_(event, false, error);
+        gimbal_.record_progress("gimbal_task_failed");
+      };
+
+  send_goal_options.feedback_callback =
+      [this](GoalHandleFollowJointTrajectory::SharedPtr,
+             const std::shared_ptr<const FollowJointTrajectory::Feedback> feedback) {
+        RCLCPP_DEBUG(node_->get_logger(), "Gimbal feedback joints=%zu", feedback->desired.positions.size());
+      };
+
+  {
+    std::lock_guard<std::mutex> lk(action_future_mutex_);
+    prune_ready_futures(gimbal_goal_futures_);
+    gimbal_goal_futures_.push_back(gimbal_action_client_->async_send_goal(goal, send_goal_options));
+  }
+  RCLCPP_INFO(
+      node_->get_logger(),
+      "Sent gimbal goal for task %u (type=%s, camera=%s, calibration_type=%s, calibration_hint=%s, zoom=%.3f)",
+      event.task_id,
+      command_type.c_str(),
+      event.camera_type.c_str(),
+      event.calibration_type.c_str(),
+      event.calibration_hint.c_str(),
+      event.zoom_level);
+  gimbal_.record_progress("gimbal_goal_dispatch_requested");
+}
+
+void GimbalTaskExecutor::on_execute_gimbal_setting(const Event& event) {
+  using Service = rcl_interfaces::srv::SetParametersAtomically;
+  const auto& type = event.gimbal_setting_type;
+  const auto& setting = event.gimbal_setting;
+  auto request = std::make_shared<Service::Request>();
+  Json::Value applied(Json::objectValue);
+  std::string name;
+  if (type == "set_gimbal_fill_light") {
+    name = "云台补光灯设置";
+    request->parameters.push_back(rclcpp::Parameter("enabled", setting.enabled).to_parameter_msg());
+    applied["enabled"] = setting.enabled;
+  } else if (type == "set_gimbal_brightness") {
+    name = "云台亮度设置";
+    request->parameters.push_back(rclcpp::Parameter("level", setting.level).to_parameter_msg());
+    applied["level"] = setting.level;
+  } else {
+    name = "云台光圈设置";
+    request->parameters.push_back(rclcpp::Parameter("mode", setting.mode).to_parameter_msg());
+    applied["mode"] = setting.mode;
+    if (setting.mode == "iris_first") {
+      request->parameters.push_back(rclcpp::Parameter("value", setting.value).to_parameter_msg());
+      applied["value"] = setting.value;
+    }
+  }
+
+  bool success = false;
+  std::string reason;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(event.timeout_seconds);
+  try {
+    if (!gimbal_settings_client_->wait_for_service(1s)) {
+      reason = "gimbal camera settings service unavailable";
+    } else {
+      auto pending = gimbal_settings_client_->async_send_request(request);
+      if (pending.wait_until(deadline) != std::future_status::ready) {
+        gimbal_settings_client_->remove_pending_request(pending);
+        reason = "gimbal camera setting timed out before readback confirmation";
+      } else {
+        const auto response = pending.get();
+        success = response->result.successful;
+        reason = response->result.reason;
+      }
+    }
+  } catch (const std::exception& error) {
+    reason = error.what();
+  }
+  std::vector<PluginEventField> fields{
+      event_field("task_id", "动作ID", "integer", std::to_string(event.task_id)),
+      event_field("waypoint_id", "航点ID", "integer", std::to_string(event.waypoint_id))};
+  if (success) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    fields.push_back(event_field("applied", "生效设置", "json", Json::writeString(writer, applied)));
+  } else {
+    if (reason.empty()) reason = "gimbal rejected the camera setting";
+    fields.push_back(event_field("error", "错误信息", "text", reason));
+  }
+  publish_(event, type + (success ? ".complete" : ".error"),
+                                name + (success ? "完成" : "失败"), success ? "info" : "error", fields);
+  result_(event, success, reason);
+}
+
+}  // namespace inspection_task_plugins
+
+PLUGINLIB_EXPORT_CLASS(inspection_task_plugins::GimbalTaskExecutor, inspection_task_hub::ITaskPlugin)

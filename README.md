@@ -1,6 +1,6 @@
 # inspection_task_plugins
 
-启动 `inspection_task_hub` 前加载包含此包的 ROS 2 overlay。节点通过 pluginlib 自动发现并加载已安装的插件。构建底座后，可以单独编译插件包，再启动节点验收。
+启动 `inspection_task_hub` 前加载包含此包的 ROS 2 overlay。节点通过 pluginlib 自动发现并加载已安装的插件。标准巡检部署需要同时安装两个包。站立、趴下、运动设置、云台控制、告警灯、障碍快照、抓拍录像、算法任务与六类传感器监控由此包加载，沿用原有路线类型、参数和 ROS 接口。升级插件契约时先构建两个包，后续仅修改插件实现可以单独重编此包。
 
 ```bash
 cd ~/Workspace/task_ws
@@ -8,7 +8,7 @@ source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 colcon build --packages-select inspection_task_plugins
 source install/local_setup.bash
-colcon test --packages-select inspection_task_plugins --return-code-on-test-failure
+colcon test --packages-select inspection_task_hub inspection_task_plugins --return-code-on-test-failure
 ```
 
 ## 路线配置

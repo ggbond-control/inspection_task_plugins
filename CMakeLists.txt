@@ -11,29 +11,133 @@ find_package(ament_cmake REQUIRED)
 find_package(inspection_task_hub REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)
+find_package(inspection_interfaces REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(control_msgs REQUIRED)
+find_package(ament_index_cpp REQUIRED)
+find_package(jsoncpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(nlohmann_json REQUIRED)
+find_package(CURL REQUIRED)
 
 add_library(inspection_task_plugins SHARED
   src/service_topic_plugin.cpp
+  src/trigger_task_plugin.cpp
+  src/motion_command_plugin.cpp
+  src/gimbal_task_plugin.cpp
+  src/obstacle_snapshot.cpp
+  src/light_controller.cpp
   src/diagnostic_sensor_plugin.cpp
+  src/sensor_properties.cpp
+  src/sensor_properties_plugin.cpp
+  src/media_tasks_plugin.cpp
+  src/executors/capture_task_executor.cpp
+  src/executors/algorithm_task_executor.cpp
+  src/executors/algorithm_result_media_manager.cpp
+  src/core/config/capture_task_config.cpp
+  src/core/config/algorithm_task_config.cpp
+  src/core/config/alarm_task_config.cpp
+  src/monitoring/sensor_monitor_plugin.cpp
+  src/monitoring/gas_monitor.cpp
+  src/monitoring/thermal_camera_monitor.cpp
+  src/monitoring/thermal_camera_status.cpp
+  src/monitoring/thermal_camera_properties.cpp
 )
-ament_target_dependencies(inspection_task_plugins pluginlib rclcpp std_msgs std_srvs diagnostic_msgs)
+target_include_directories(inspection_task_plugins PRIVATE include)
+ament_target_dependencies(inspection_task_plugins pluginlib rclcpp rclcpp_action rcl_interfaces std_msgs std_srvs diagnostic_msgs inspection_interfaces geometry_msgs nav_msgs control_msgs ament_index_cpp)
 target_link_libraries(inspection_task_plugins
   inspection_task_hub::task_hub_plugin_api
   nlohmann_json::nlohmann_json
+  JsonCpp::JsonCpp
+  CURL::libcurl
 )
 pluginlib_export_plugin_description_file(inspection_task_hub plugins.xml)
 install(TARGETS inspection_task_plugins LIBRARY DESTINATION lib)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(gimbal_pose_resolver_test test/gimbal_pose_resolver_test.cpp)
+  target_include_directories(gimbal_pose_resolver_test PRIVATE include)
+  ament_target_dependencies(gimbal_pose_resolver_test nav_msgs)
+  target_link_libraries(gimbal_pose_resolver_test inspection_task_hub::task_hub_plugin_api)
+  ament_add_gtest(sensor_properties_test test/sensor_properties_test.cpp src/sensor_properties.cpp)
+  target_include_directories(sensor_properties_test PRIVATE include)
+  ament_target_dependencies(sensor_properties_test diagnostic_msgs)
+  ament_add_gtest(thermal_camera_status_test test/thermal_camera_status_test.cpp)
+  target_include_directories(thermal_camera_status_test PRIVATE include)
+  target_link_libraries(thermal_camera_status_test inspection_task_plugins inspection_task_hub::task_hub_plugin_api)
+  ament_target_dependencies(thermal_camera_status_test rclcpp diagnostic_msgs)
+  foreach(sensor_test IN ITEMS atmospheric_monitor_test ultrahigh_monitor_test alarm_rearm_smoke_test smoke_alarm_metadata_test)
+    add_executable(${sensor_test} test/${sensor_test}.cpp)
+    target_include_directories(${sensor_test} PRIVATE include)
+    target_link_libraries(${sensor_test} inspection_task_plugins inspection_task_hub::task_hub_alarm_policy)
+  endforeach()
+  add_test(NAME alarm_rearm_smoke_test COMMAND alarm_rearm_smoke_test)
+  set_tests_properties(alarm_rearm_smoke_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+  add_test(NAME atmospheric_monitor_test COMMAND atmospheric_monitor_test)
+  add_test(NAME smoke_monitor_audio_test COMMAND atmospheric_monitor_test smoke)
+  add_test(NAME ultrahigh_monitor_test COMMAND ultrahigh_monitor_test)
+  add_test(NAME smoke_alarm_metadata_test COMMAND smoke_alarm_metadata_test)
+  set_tests_properties(atmospheric_monitor_test smoke_monitor_audio_test ultrahigh_monitor_test
+    smoke_alarm_metadata_test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+  set_tests_properties(atmospheric_monitor_test smoke_monitor_audio_test PROPERTIES
+    ENVIRONMENT "ROS_DOMAIN_ID=176;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;RMW_IMPLEMENTATION=rmw_fastrtps_cpp")
+  set_tests_properties(ultrahigh_monitor_test PROPERTIES
+    ENVIRONMENT "ROS_DOMAIN_ID=177;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;RMW_IMPLEMENTATION=rmw_fastrtps_cpp")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   enable_testing()
+  get_filename_component(task_hub_prefix "${inspection_task_hub_DIR}/../../.." ABSOLUTE)
+  ament_add_gtest(capture_task_config_test test/capture_task_config_test.cpp)
+  target_include_directories(capture_task_config_test PRIVATE include)
+  target_link_libraries(capture_task_config_test inspection_task_plugins inspection_task_hub::task_hub_core)
+  ament_add_gtest(thermal_alarm_config_test test/thermal_alarm_config_test.cpp)
+  target_include_directories(thermal_alarm_config_test PRIVATE include)
+  target_link_libraries(thermal_alarm_config_test inspection_task_plugins inspection_task_hub::task_hub_core)
+  target_compile_definitions(thermal_alarm_config_test PRIVATE
+    THERMAL_EXAMPLE_ROUTE="${task_hub_prefix}/share/inspection_task_hub/config/selected_region_thermal_example.yaml")
+  add_executable(call_num_algo_task_test test/call_num_algo_task_test.cpp)
+  target_include_directories(call_num_algo_task_test PRIVATE include)
+  target_link_libraries(call_num_algo_task_test inspection_task_plugins inspection_task_hub::task_hub_core)
+  add_test(NAME call_num_algo_task_test COMMAND call_num_algo_task_test)
+  set(task_hub_node "${task_hub_prefix}/lib/inspection_task_hub/task_hub_node")
+  ament_add_gtest(algorithm_result_media_manager_test test/algorithm_result_media_manager_test.cpp)
+  target_include_directories(algorithm_result_media_manager_test PRIVATE include)
+  target_link_libraries(algorithm_result_media_manager_test inspection_task_plugins)
+  add_test(NAME thermal_alarm_reporting_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/thermal_alarm_reporting_chain_test.py "${task_hub_node}")
+  set_tests_properties(thermal_alarm_reporting_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+  add_test(NAME single_detection_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/single_detection_chain_test.py "${task_hub_node}")
+  set_tests_properties(single_detection_chain_test PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
+  add_test(NAME visual_algorithm_alarm_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/visual_algorithm_alarm_test.py "${task_hub_node}")
+  set_tests_properties(visual_algorithm_alarm_test PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE)
   add_test(NAME task_plugin_chain_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/task_plugin_chain_test.py)
   set_tests_properties(task_plugin_chain_test PROPERTIES TIMEOUT 60)
+  add_test(NAME mode_action_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/mode_action_chain_test.py
+      "${task_hub_node}")
+  set_tests_properties(mode_action_chain_test PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+  add_test(NAME set_speed_limit_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/set_speed_limit_chain_test.py
+      "${task_hub_node}")
+  set_tests_properties(set_speed_limit_chain_test PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE)
+  add_test(NAME gimbal_camera_settings_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/gimbal_camera_settings_chain_test.py
+      "${task_hub_node}")
+  set_tests_properties(gimbal_camera_settings_chain_test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+  add_test(NAME gimbal_horizon_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/gimbal_horizon_chain_test.py
+      "${task_hub_node}")
+  set_tests_properties(gimbal_horizon_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+  install(TARGETS alarm_rearm_smoke_test atmospheric_monitor_test ultrahigh_monitor_test
+    smoke_alarm_metadata_test call_num_algo_task_test DESTINATION lib/${PROJECT_NAME})
 endif()
 
 ament_package()

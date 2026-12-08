@@ -5,4 +5,28 @@
   <class name="inspection_task_plugins/DiagnosticSensor" type="inspection_task_plugins::DiagnosticSensorPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Monitor DiagnosticStatus and report sensor properties and alarms.</description>
   </class>
+  <class name="inspection_task_plugins/TriggerTask" type="inspection_task_plugins::TriggerTaskPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Execute the standard stand and lie actions.</description>
+  </class>
+  <class name="inspection_task_plugins/MotionCommand" type="inspection_task_plugins::MotionCommandExecutor" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Execute route modes, speed limits and gaits.</description>
+  </class>
+  <class name="inspection_task_plugins/ObstacleSnapshot" type="inspection_task_plugins::ObstacleSnapshotPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Record obstacle observations and optional camera snapshots.</description>
+  </class>
+  <class name="inspection_task_plugins/AlarmLight" type="inspection_task_plugins::AlarmLightPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Control the standard alarm light.</description>
+  </class>
+  <class name="inspection_task_plugins/GimbalTask" type="inspection_task_plugins::GimbalTaskExecutor" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Execute gimbal trajectories and camera settings.</description>
+  </class>
+  <class name="inspection_task_plugins/SensorProperties" type="inspection_task_plugins::SensorPropertiesPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Report the standard gas, atmospheric and acoustic device properties.</description>
+  </class>
+  <class name="inspection_task_plugins/SensorMonitor" type="inspection_task_plugins::SensorMonitorPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Run the standard inspection sensor monitoring sessions.</description>
+  </class>
+  <class name="inspection_task_plugins/MediaTasks" type="inspection_task_plugins::MediaTasksPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Execute capture tasks and algorithm sessions, including alarm snapshots.</description>
+  </class>
 </library>

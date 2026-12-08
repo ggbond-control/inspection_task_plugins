@@ -9,8 +9,18 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>inspection_task_hub</depend>
+  <depend>libcurl-dev</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>inspection_interfaces</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>control_msgs</depend>
+  <depend>ament_index_cpp</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <depend>jsoncpp</depend>
+  <depend>rcl_interfaces</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <depend>diagnostic_msgs</depend>
@@ -18,10 +28,7 @@
 
   <test_depend>rclpy</test_depend>
   <test_depend>ament_index_python</test_depend>
-  <test_depend>nav_msgs</test_depend>
   <test_depend>nav2_msgs</test_depend>
-  <test_depend>inspection_interfaces</test_depend>
-  <test_depend>rcl_interfaces</test_depend>
   <test_depend>rmw_fastrtps_cpp</test_depend>
 
   <export>

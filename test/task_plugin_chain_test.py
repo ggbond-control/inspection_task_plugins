@@ -14,9 +14,9 @@ os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
 
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from diagnostic_msgs.msg import DiagnosticStatus
+from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 from inspection_interfaces.msg import PlatformEvent
-from inspection_interfaces.srv import GetStatus, StartRoute, ValidateRouteWaypoints
+from inspection_interfaces.srv import ControlAlarmOutput, GetStatus, StartRoute, ValidateRouteWaypoints
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
@@ -47,7 +47,7 @@ class TaskPluginChain(unittest.TestCase):
         self.addCleanup(rclpy.shutdown)
         self.addCleanup(self.node.destroy_node)
         calls, messages, events, properties = [], [], [], []
-        arrivals = []
+        arrivals, light_requests = [], []
 
         def trigger(_request, response):
             calls.append('trigger')
@@ -63,15 +63,24 @@ class TaskPluginChain(unittest.TestCase):
             response.results = [SetParametersResult(successful=True) for _ in request.parameters]
             return response
 
+        def light(request, response):
+            light_requests.append({
+                parameter.name: (parameter.value.bool_value if parameter.name == 'enable' else
+                                 parameter.value.integer_value if parameter.name == 'blink_period_ms' else
+                                 parameter.value.string_value)
+                for parameter in request.parameters
+            })
+            return policy(request, response)
+
         def navigate(handle):
             arrivals.append(handle.request.pose.pose.position.x)
             handle.succeed()
             return NavigateToPose.Result()
 
         self.node.create_service(Trigger, '/plugin_test/trigger', trigger)
-        for name in ('/next_goal_policy', '/alarm_aggregator_node/set_parameters',
-                     '/light_manager/set_parameters'):
+        for name in ('/next_goal_policy', '/alarm_aggregator_node/set_parameters'):
             self.node.create_service(SetParameters, name, policy)
+        self.node.create_service(SetParameters, '/light_manager/set_parameters', light)
         self.node.create_service(ValidateRouteWaypoints, '/validate_route_waypoints', accept)
         for source in ('gas', 'thermal_camera', 'smoke', 'atmospheric', 'ultrahigh', 'acoustic'):
             self.node.create_service(Trigger, f'/monitor/{source}/stop', accept)
@@ -84,6 +93,18 @@ class TaskPluginChain(unittest.TestCase):
                                       lambda msg: properties.append(json.loads(msg.data)),
                                       qos_profile_sensor_data)
         sensor = self.node.create_publisher(DiagnosticStatus, '/plugin_test/status', 10)
+        gas = self.node.create_publisher(DiagnosticStatus, '/monitor/gas/status', 10)
+        atmospheric = self.node.create_publisher(DiagnosticStatus, '/monitor/atmospheric/status', 10)
+        acoustic = self.node.create_publisher(DiagnosticStatus, '/monitor/acoustic/status', 10)
+        gas_reading = DiagnosticStatus(values=[
+            KeyValue(key='sensor.1.concentration', value='2.5'),
+        ])
+        atmospheric_reading = DiagnosticStatus(values=[
+            KeyValue(key='temperature_c', value='23.5'),
+        ])
+        acoustic_reading = DiagnosticStatus(values=[
+            KeyValue(key='source_spl_max_db', value='42'),
+        ])
         odometry = self.node.create_publisher(Odometry, '/odometry_multi_maps', 10)
         sample = DiagnosticStatus(name='mock_pressure', message='normal', level=DiagnosticStatus.OK)
 
@@ -94,6 +115,9 @@ class TaskPluginChain(unittest.TestCase):
             message.pose.pose.orientation.w = 1.
             odometry.publish(message)
             sensor.publish(sample)
+            gas.publish(gas_reading)
+            atmospheric.publish(atmospheric_reading)
+            acoustic.publish(acoustic_reading)
 
         self.node.create_timer(.05, publish)
         with tempfile.TemporaryDirectory(prefix='task_plugin_chain_') as directory:
@@ -121,6 +145,25 @@ class TaskPluginChain(unittest.TestCase):
                     start = self.node.create_client(StartRoute, '/start_route')
                     status = self.node.create_client(GetStatus, '/get_status')
                     self.assertTrue(start.wait_for_service(timeout_sec=15))
+
+                    alarm = self.node.create_client(ControlAlarmOutput, '/task_hub/alarm_output')
+                    self.assertTrue(alarm.wait_for_service(timeout_sec=5))
+                    response = self.call(alarm, ControlAlarmOutput.Request(
+                        active=True, alarm_category='gas', light_color='red',
+                        light_mode='blink', blink_period_ms=750))
+                    self.assertTrue(response.success, response.message)
+                    self.assertEqual(light_requests[-1], {
+                        'enable': True, 'light_color': 'red', 'light_mode': 'blink',
+                        'blink_period_ms': 750,
+                    })
+                    response = self.call(alarm, ControlAlarmOutput.Request(active=False))
+                    self.assertTrue(response.success, response.message)
+                    self.assertEqual(light_requests[-1], {'enable': False})
+                    self.until(lambda: any(
+                        any(sensor['concentration'] == 2.5 for sensor in snapshot.get('gas_sensor', []))
+                        and snapshot.get('atmospheric_sensor', {}).get('online')
+                        and snapshot.get('acoustic', {}).get('source_spl_max_db') == 42
+                        for snapshot in properties))
 
                     def start_route():
                         route_path.write_text(json.dumps(route))
@@ -185,7 +228,8 @@ class TaskPluginChain(unittest.TestCase):
                             process.kill()
                             process.wait()
                 self.assertEqual(process.returncode, 0, log_path.read_text())
-                for name in ('ServiceTopic', 'DiagnosticSensor'):
+                for name in ('ServiceTopic', 'DiagnosticSensor', 'AlarmLight', 'SensorProperties',
+                             'TriggerTask', 'MotionCommand', 'GimbalTask', 'ObstacleSnapshot'):
                     self.assertIn(f'Loaded task hub plugin: inspection_task_plugins/{name}',
                                   log_path.read_text())
 
