@@ -1,0 +1,7 @@
+version: 1
+
+gimbal:
+  # Relative to the robot odometry pose origin: +x forward, +y left, +z up.
+  # Units: meters. Initial values copied from the existing D1M task configuration;
+  # verify against the physical installation before deployment.
+  mount_offset: [0.23, 0.10, 0.18]

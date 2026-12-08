@@ -12,7 +12,7 @@ namespace inspection_task_plugins {
 DeviceCalibration load_device_calibration(const std::string& path) {
   DeviceCalibration calibration;
   calibration.source_path = path.empty()
-      ? ament_index_cpp::get_package_share_directory("inspection_task_hub") +
+      ? ament_index_cpp::get_package_share_directory("inspection_task_plugins") +
             "/config/device_calibration/d1m.yaml"
       : path;
   calibration.source_path = std::filesystem::absolute(calibration.source_path).lexically_normal().string();

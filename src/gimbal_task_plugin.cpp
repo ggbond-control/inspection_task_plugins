@@ -13,7 +13,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rcl_interfaces/srv/set_parameters_atomically.hpp>
 
-#include "core/model/manual_focus_calibration.hpp"
+#include "executors/manual_focus_calibration.hpp"
 #include "executors/gimbal_pose_resolver.hpp"
 #include "app/action_goal_utils.hpp"
 #include "plugins/task_plugin.hpp"
@@ -112,6 +112,13 @@ void GimbalTaskExecutor::execute(const Event& event, ExecutorContext&) {
 
 void GimbalTaskExecutor::initialize(TaskPluginContext& context) {
   node_ = &context.node();
+  if (!node_->has_parameter("device_calibration_file")) {
+    node_->declare_parameter<std::string>(
+        "device_calibration_file",
+        ament_index_cpp::get_package_share_directory("inspection_task_plugins") +
+            "/config/device_calibration/d1m.yaml");
+  }
+  context.register_event_log("device_calibration_loaded");
   log_ = context.log_event_callback();
   publish_ = context.action_event_callback();
   error_ = context.error_event_callback();
@@ -328,7 +335,7 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
       const bool automatic_focus = config.focus_mode == "manual" && config.manual_focus_position == 0;
       if (automatic_focus) {
         config.manual_focus_position = calibrated_manual_focus(
-            ament_index_cpp::get_package_share_directory("inspection_task_hub") +
+            ament_index_cpp::get_package_share_directory("inspection_task_plugins") +
                 "/config/manual_focus_calibration.yaml", config.zoom_level, distance);
       }
       std::ostringstream audit;

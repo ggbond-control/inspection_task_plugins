@@ -2,9 +2,10 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
-#include "core/model/manual_focus_calibration.hpp"
+#include "executors/manual_focus_calibration.hpp"
 #include "core/route/route_manager.hpp"
 using namespace inspection_task_hub;
+using inspection_task_plugins::calibrated_manual_focus;
 
 namespace {
 bool load(const std::string& data, RouteDef& route, std::string* error = nullptr) {

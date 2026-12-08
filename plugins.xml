@@ -29,6 +29,12 @@
   <class name="inspection_task_plugins/MediaTasks" type="inspection_task_plugins::MediaTasksPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Execute capture tasks and algorithm sessions, including alarm snapshots.</description>
   </class>
+  <class name="inspection_task_plugins/LocalizationHealth" type="inspection_task_plugins::LocalizationHealthPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Detect sustained localization loss and stop the active route.</description>
+  </class>
+  <class name="inspection_task_plugins/ModuleHeartbeat" type="inspection_task_plugins::ModuleHeartbeatPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Report configurable module health from diagnostic heartbeats.</description>
+  </class>
   <class name="inspection_task_plugins/PlatformEvents" type="inspection_task_plugins::PlatformEventsSink" base_class_type="inspection_task_hub::IPlatformSink">
     <description>Publish the standard platform action and alarm topic.</description>
   </class>

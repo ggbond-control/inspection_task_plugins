@@ -9,7 +9,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 
-#include "core/model/manual_focus_calibration.hpp"
+#include "executors/manual_focus_calibration.hpp"
 #include "core/route/route_yaml_utils.hpp"
 
 namespace inspection_task_plugins {
@@ -196,7 +196,7 @@ void validate_task_camera_config(const TaskDef& task, RouteDef::CoordinateType c
       throw std::runtime_error("automatic manual focus requires metric map coordinates, not GPS");
     }
     const auto calibration_path = ament_index_cpp::get_package_share_directory(
-        "inspection_task_hub") + "/config/manual_focus_calibration.yaml";
+        "inspection_task_plugins") + "/config/manual_focus_calibration.yaml";
     manual_focus_fit(calibration_path, focus.zoom_level);
     // Keep zero as the automatic sentinel; resolve against live odometry
     // for every execution, retry and repeat, without mutating the route.

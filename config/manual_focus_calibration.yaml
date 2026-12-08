@@ -1,0 +1,125 @@
+version: 1
+distance_metric: xy
+rounding: nearest_integer
+out_of_range_policy: extrapolate
+unsupported_zoom_policy: reject
+calibrations:
+- zoom_level: 1
+  samples:
+  - distance_m: 1.0
+    focus_position: 29227
+  - distance_m: 5.0
+    focus_position: 29150
+  - distance_m: 7.0
+    focus_position: 29120
+  fit:
+    model: linear
+    coefficients:
+    - 29243.821428571453
+    - -18.03571428571599
+    distance_min_m: 1.0
+    distance_max_m: 7.0
+    training_rmse: 2.6231569493555624
+    loo_rmse: 11.450780338933178
+- zoom_level: 3
+  samples:
+  - distance_m: 3.0
+    focus_position: 39907
+  - distance_m: 7.0
+    focus_position: 39804
+  - distance_m: 10.0
+    focus_position: 39750
+  fit:
+    model: linear
+    coefficients:
+    - 39971.05405405405
+    - -22.608108108108464
+    distance_min_m: 3.0
+    distance_max_m: 10.0
+    training_rmse: 6.241751313490915
+    loo_rmse: 23.65074138431894
+- zoom_level: 5
+  samples:
+  - distance_m: 1.6
+    focus_position: 45561
+  - distance_m: 2.0
+    focus_position: 45354
+  - distance_m: 4.0
+    focus_position: 44899
+  - distance_m: 7.0
+    focus_position: 44710
+  - distance_m: 10.0
+    focus_position: 44633
+  fit:
+    model: inverse_distance
+    coefficients:
+    - 44456.10056354451
+    - 1777.9673532840675
+    distance_min_m: 1.6
+    distance_max_m: 10.0
+    training_rmse: 4.958059623215531
+    loo_rmse: 9.906864357453372
+- zoom_level: 7
+  samples:
+  - distance_m: 1.6
+    focus_position: 48508
+  - distance_m: 3.0
+    focus_position: 47511
+  - distance_m: 5.0
+    focus_position: 47099
+  - distance_m: 7.0
+    focus_position: 46884
+  - distance_m: 10.0
+    focus_position: 46729
+  fit:
+    model: inverse_distance
+    coefficients:
+    - 46403.31034782278
+    - 3364.6019873782666
+    distance_min_m: 1.6
+    distance_max_m: 10.0
+    training_rmse: 12.879433043172625
+    loo_rmse: 18.3062153887022
+- zoom_level: 10
+  samples:
+  - distance_m: 1.6
+    focus_position: 48972
+  - distance_m: 3.0
+    focus_position: 47365
+  - distance_m: 5.0
+    focus_position: 46480
+  - distance_m: 7.0
+    focus_position: 46102
+  - distance_m: 10.0
+    focus_position: 45818
+  fit:
+    model: shifted_inverse
+    coefficients:
+    - 45061.05826741446
+    - 7722.2321833692895
+    - 0.37322963218120553
+    distance_min_m: 1.6
+    distance_max_m: 10.0
+    training_rmse: 12.257108482477852
+    loo_rmse: 153.74182756754203
+- zoom_level: 12
+  samples:
+  - distance_m: 1.6
+    focus_position: 47356
+  - distance_m: 3.0
+    focus_position: 44779
+  - distance_m: 5.0
+    focus_position: 43516
+  - distance_m: 7.0
+    focus_position: 43017
+  - distance_m: 10.0
+    focus_position: 42605
+  fit:
+    model: inverse_distance
+    coefficients:
+    - 41719.34271378846
+    - 9046.797452921352
+    distance_min_m: 1.6
+    distance_max_m: 10.0
+    training_rmse: 23.670275363144363
+    loo_rmse: 64.41168335163013

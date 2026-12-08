@@ -25,6 +25,12 @@ colcon test --packages-select inspection_task_hub inspection_task_plugins --retu
 
 实现新输出时，继承 `plugins/platform_sink.hpp` 中的 `IPlatformSink`，在 `plugins.xml` 中注册，并链接 `inspection_task_hub::task_hub_plugin_api`。
 
+## 健康监控与云台标定
+
+- `LocalizationHealth` 订阅 `localization_health_topic`（默认 `/localization_health`）。`localization_health_timeout_seconds`（默认 `0.5`）限制报告时间戳的有效期和连续报告之间的间隔。有效的定位丢失报告持续至少 2 秒时，停止当前运行或暂停的路线。
+- `ModuleHeartbeat` 根据节点参数 `heartbeat_modules`（默认 `[navigation, gimbal]`）创建订阅。每个模块可设置 `<模块名>_heartbeat_topic`，默认为 `/inspection_task_hub/heartbeat/<模块名>`。例如，添加 `payload` 可将模块列表设为 `[navigation, gimbal, payload]`，并按需配置 `payload_heartbeat_topic`。核心用 `heartbeat_timeout_seconds`（默认 `3.0`）检查已注册模块。
+- `GimbalTask` 声明 `device_calibration_file`，默认使用此包安装的 `config/device_calibration/d1m.yaml`。手动对焦标定表和拟合说明也随源码维护。 [自动手动对焦](docs/manual_focus_auto.md)
+
 ## 路线配置
 
 以下任务可放入现有路线的 `route.waypoints[].tasks`。

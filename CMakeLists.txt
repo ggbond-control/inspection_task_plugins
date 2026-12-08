@@ -46,6 +46,7 @@ add_library(inspection_task_plugins SHARED
   src/core/config/device_calibration.cpp
   src/core/config/motion_task_config.cpp
   src/core/config/trigger_alarm_config.cpp
+  src/monitoring/health_plugins.cpp
   src/monitoring/sensor_monitor_plugin.cpp
   src/monitoring/gas_monitor.cpp
   src/monitoring/thermal_camera_monitor.cpp
@@ -67,12 +68,16 @@ target_link_libraries(inspection_task_plugins
 )
 pluginlib_export_plugin_description_file(inspection_task_hub plugins.xml)
 install(TARGETS inspection_task_plugins LIBRARY DESTINATION lib)
+install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
 
 install(PROGRAMS scripts/fetch_inspection_reports.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(localization_loss_test test/localization_loss_test.cpp)
+  target_include_directories(localization_loss_test PRIVATE include)
+  ament_target_dependencies(localization_loss_test diagnostic_msgs)
   ament_add_gtest(gimbal_pose_resolver_test test/gimbal_pose_resolver_test.cpp)
   target_include_directories(gimbal_pose_resolver_test PRIVATE include)
   ament_target_dependencies(gimbal_pose_resolver_test nav_msgs)
@@ -125,7 +130,7 @@ if(BUILD_TESTING)
     target_link_libraries(${task_test} inspection_task_plugins inspection_task_hub::task_hub_core)
   endforeach()
   target_compile_definitions(manual_focus_calibration_test PRIVATE
-    CALIBRATION_SOURCE_PATH="${task_hub_prefix}/share/inspection_task_hub/config/manual_focus_calibration.yaml")
+    CALIBRATION_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/config/manual_focus_calibration.yaml")
   foreach(config_test IN ITEMS route_manager_multi_waypoint_defaults_test trigger_alarm_task_test)
     add_executable(${config_test} test/${config_test}.cpp)
     target_include_directories(${config_test} PRIVATE include)
@@ -145,6 +150,9 @@ if(BUILD_TESTING)
   target_link_libraries(call_num_algo_task_test inspection_task_plugins inspection_task_hub::task_hub_core)
   add_test(NAME call_num_algo_task_test COMMAND call_num_algo_task_test)
   set(task_hub_node "${task_hub_prefix}/lib/inspection_task_hub/task_hub_node")
+  add_test(NAME device_calibration_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/device_calibration_chain_test.py "${task_hub_node}")
+  set_tests_properties(device_calibration_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   add_test(NAME platform_sink_chain_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/platform_sink_chain_test.py "${task_hub_node}")
   set_tests_properties(platform_sink_chain_test PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
