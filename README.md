@@ -1,0 +1,48 @@
+# inspection_task_plugins
+
+启动 `inspection_task_hub` 前加载包含此包的 ROS 2 overlay。节点通过 pluginlib 自动发现并加载已安装的插件。构建底座后，可以单独编译插件包，再启动节点验收。
+
+```bash
+cd ~/Workspace/task_ws
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+colcon build --packages-select inspection_task_plugins
+source install/local_setup.bash
+colcon test --packages-select inspection_task_plugins --return-code-on-test-failure
+```
+
+## 路线配置
+
+以下任务可放入现有路线的 `route.waypoints[].tasks`。
+
+```yaml
+- id: 11
+  type: service_topic
+  timeout: 5
+  max_retry: 1
+  data:
+    service: /example/trigger
+- id: 12
+  type: service_topic
+  timeout: 5
+  data:
+    topic: /example/command
+    message: inspect
+- id: 13
+  type: diagnostic_sensor
+  timeout: 15
+  trigger_timeout_seconds: 10
+  data:
+    topic: /example/status
+    alarm_level: 2
+```
+
+`service_topic` 支持 `std_srvs/srv/Trigger` 服务和 `std_msgs/msg/String` 话题。服务以响应中的 `success` 为准。话题发送前等待至少一个订阅者，发布成功即结束任务。等待和服务响应计入任务超时。路线文件可选择 ROS 服务或话题，部署时应只加载可信路线。
+
+`diagnostic_sensor` 订阅 `diagnostic_msgs/msg/DiagnosticStatus`，支持 WARN（1）和 ERROR（2，默认）。活跃检测时向 `/task_hub/properties` 上报 `diagnostic_sensor` 字段，告警沿用平台事件通道，标识符为 `alert.diagnostic_sensor`。在任务中加上 `end_waypoint_id` 可持续检测到指定航点。每种监控类型同时占用一个会话。
+
+## C++ 扩展
+
+实现 `plugins/task_plugin.hpp` 中的 `ITaskPlugin`，在 `initialize()` 中按需注册配置解析器、执行器、监控或属性提供者。通过 `PLUGINLIB_EXPORT_CLASS` 导出，在 `plugins.xml` 声明类，并把源文件加入 CMake 目标。插件链接 `inspection_task_hub::task_hub_plugin_api`。
+
+使用命令中的 `raw_config` 读取自定义 YAML。保存路线时可通过 `TaskConfigOptions::serialize` 覆盖自定义字段。执行器应使用原命令和 `task_result_callback()` 回传结果，以便底座识别过期执行。跨航点执行器需要确认停止，启动失败也通过同一个回调上报。监控通过当前会话的 `ReportSample` 回传有效采样，停止时释放订阅或设备资源。

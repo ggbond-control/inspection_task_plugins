@@ -1,0 +1,8 @@
+<library path="inspection_task_plugins">
+  <class name="inspection_task_plugins/ServiceTopic" type="inspection_task_plugins::ServiceTopicPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Execute a Trigger service or publish a String from route YAML.</description>
+  </class>
+  <class name="inspection_task_plugins/DiagnosticSensor" type="inspection_task_plugins::DiagnosticSensorPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Monitor DiagnosticStatus and report sensor properties and alarms.</description>
+  </class>
+</library>
