@@ -156,10 +156,16 @@ class GimbalCameraSettingsChain(unittest.TestCase):
                              for severity, data in events['algorithm.error']],
                             [('error', '109', 'ALGORITHM_TIMEOUT'), ('error', '110', 'ALGORITHM_TIMEOUT')],
                         )
+                        for _, data in events['algorithm.error']:
+                            self.assertEqual(data['message'], '算法调用超时')
+                            self.assertTrue(data['reason'])
+                            self.assertNotIn('error_message', data)
                         self.assertNotIn('alert.algorithm.results', events)
                         severity, failure = events['set_gimbal_brightness.error'][0]
                         self.assertEqual(severity, 'error')
-                        self.assertEqual(failure['error'], 'mock brightness mismatch')
+                        self.assertEqual(failure['message'], '云台亮度设置失败')
+                        self.assertEqual(failure['reason'], 'mock brightness mismatch')
+                        self.assertNotIn('error', failure)
                         for event_type, expected in [
                             ('set_gimbal_fill_light', [{'enabled': True}, {'enabled': False}]),
                             ('set_gimbal_brightness', [{'level': 65}]),

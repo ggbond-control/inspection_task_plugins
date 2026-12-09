@@ -17,7 +17,7 @@ os.environ.update(ROS_DOMAIN_ID='216',
 import rclpy
 from inspection_interfaces.msg import PlatformEvent
 from inspection_interfaces.srv import GetStatus, StartRoute, ValidateRouteWaypoints
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
 from rcl_interfaces.srv import SetParameters
@@ -44,13 +44,20 @@ class PlatformSinkChain(unittest.TestCase):
         self.node = rclpy.create_node('sink_chain_mock')
         self.addCleanup(self.node.destroy_node)
         self.events = []
+        self.navigation_detail = None
+        self.validation_failure = None
 
         def navigate(handle):
+            if self.navigation_detail is not None and handle.request.pose.pose.position.x == 1.:
+                handle.abort()
+                return NavigateToPose.Result(
+                    error_code=ComputePathToPose.Result.NO_VALID_PATH, error_msg=self.navigation_detail)
             handle.succeed()
             return NavigateToPose.Result()
 
         def accept_route(_request, response):
-            response.success = True
+            response.success = self.validation_failure is None
+            response.message = self.validation_failure or ""
             return response
 
         def accept_policy(request, response):
@@ -77,10 +84,14 @@ class PlatformSinkChain(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='platform_sinks_') as temporary:
             directory = Path(temporary)
             route_path = directory / 'route.yaml'
-            route_path.write_text(json.dumps({'route': {'name': 'sink_route', 'waypoints': [
-                {'id': 1, 'frame_id': 'map_000', 'position': [1, 0, 0], 'tasks': []},
-            ]}}))
+            waypoints = [{'id': 1, 'frame_id': 'map_000', 'position': [1, 0, 0], 'tasks': []}]
+            if self.navigation_detail is not None:
+                waypoints[0]['id'] = 4
+                waypoints.append({'id': 5, 'frame_id': 'map_000', 'position': [2, 0, 0], 'tasks': []})
+            route_path.write_text(json.dumps({'route': {'name': 'sink_route', 'waypoints': waypoints}}))
             parameters = {'runtime_log_directory': temporary, 'energy_usage_segment_recording_enabled': True}
+            if self.validation_failure is not None:
+                parameters['require_waypoint_validation_success'] = True
             if sinks is not None:
                 parameters['platform_sinks'] = sinks
             params_path = directory / 'params.yaml'
@@ -96,6 +107,15 @@ class PlatformSinkChain(unittest.TestCase):
                     if expect_topic:
                         self.until(lambda: self.node.count_publishers('/platform/action_events') == 1)
                     response = self.call(start, StartRoute.Request(route_config_path=str(route_path)))
+                    if self.validation_failure is not None:
+                        self.assertFalse(response.success, response.message)
+                        self.until(lambda: any(e.identifier == 'task.error' for e in self.events))
+                        event = next(e for e in self.events if e.identifier == 'task.error')
+                        fields = {f.identifier: f.value for f in event.output_data}
+                        self.assertEqual(fields['message'], '航点可达性校验失败，巡检启动失败')
+                        self.assertEqual(fields['reason'], self.validation_failure)
+                        self.assertNotIn('error', fields)
+                        return
                     self.assertTrue(response.success, response.message)
                     self.until(lambda: self.call(status, GetStatus.Request()).route_status.state == 3)
 
@@ -143,6 +163,32 @@ class PlatformSinkChain(unittest.TestCase):
                     self.node.destroy_client(status)
 
     def test_all_installed_sinks_are_enabled_by_default(self):
+        self.run_route(None, expect_topic=True, expect_report=True, expect_energy=True)
+
+    def test_skipped_waypoint_reports_chinese_planner_failure(self):
+        cases = (
+            ('', '全局路径规划失败，未找到有效路径'),
+            ('nav2: planner_server: footprint overlaps blocked cell (1,2) cost=254',
+             '规划时检测到机器人轮廓与障碍物重叠，无法生成有效路径'),
+        )
+        for detail, expected in cases:
+            with self.subTest(detail=detail):
+                self.navigation_detail = detail
+                self.events.clear()
+                self.run_route(None, expect_topic=True, expect_report=True, expect_energy=True)
+                errors = [event for event in self.events if event.identifier == 'move.error']
+                self.assertEqual(len(errors), 1)
+                fields = {field.identifier: field.value for field in errors[0].output_data}
+                self.assertEqual(fields['waypoint_id'], '4')
+                self.assertEqual(fields['frame_id'], 'map_000')
+                self.assertTrue(fields['message'].startswith('航点 4 导航失败并跳过：' + expected))
+                self.assertEqual(fields['reason'], detail or 'nav2 error_code=208')
+                self.assertNotIn('nav2', fields['message'])
+                self.assertNotIn('error', fields)
+                self.assertNotIn('error_message', fields)
+
+    def test_route_validation_reports_raw_failure(self):
+        self.validation_failure = 'waypoint 1 is outside map_000'
         self.run_route(None, expect_topic=True, expect_report=True, expect_energy=True)
 
     def test_report_can_run_without_other_sinks(self):

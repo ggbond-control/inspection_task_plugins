@@ -1,13 +1,68 @@
 #include "platform/platform_event_adapter.hpp"
+#include "plugins/navigation_error.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string_view>
 #include <iomanip>
 #include <sstream>
 
 namespace {
 
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+
+std::string lowercase(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return text;
+}
+
+std::string action_error_message(std::string_view identifier, const std::string& name,
+                                 const std::string& reason) {
+  const auto detail = lowercase(reason);
+  const auto has = [&detail](std::string_view keyword) {
+    return detail.find(keyword) != std::string::npos;
+  };
+  const bool timeout = has("timeout") || has("timed out");
+  if (identifier == "wait.error") {
+    if (timeout) return "等待任务超时";
+    if (has("cancel")) return "等待任务已取消";
+    if (has("interrupt")) return "等待任务被中断";
+    return "等待执行失败";
+  }
+  if (identifier == "charge.error") {
+    if (has("undock")) return timeout ? "退出充电桩超时" : "退出充电桩失败";
+    if (has("dock")) return timeout ? "对接充电桩超时" : "对接充电桩失败";
+    if (timeout) return "充电执行超时";
+    if (has("unavailable")) return "充电服务不可用";
+    return name == "充电失败" ? "充电执行失败" : name;
+  }
+  if (identifier == "video.error" || identifier == "photo.error") {
+    if (has("upload failed")) return identifier == "video.error" ? "录像上传失败" : "照片上传失败";
+    if (has("unavailable")) return "摄像设备或媒体采集服务不可用";
+    if (timeout) return identifier == "video.error" ? "录像执行超时" : "拍照执行超时";
+    if (has("rejected")) return "媒体采集请求被拒绝";
+    if (has("ffmpeg")) return "录像编码或处理失败";
+  }
+  return name;
+}
+
+std::string algorithm_error_message(const std::string& code, const std::string& reason) {
+  if (code == "ALGO_NAME_MISSING") return "缺少算法名称";
+  if (code == "ALGORITHM_MQTT_CONFIG_INVALID") return "算法通信配置无效";
+  if (code == "ALGORITHM_VIDEO_STREAM_URL_MISSING") return "缺少算法所需的视频流地址";
+  if (code == "ALGORITHM_IMAGE_PREPARE_FAILED") return "算法输入图片准备失败";
+  if (code == "ALGORITHM_STOPPED") return "算法已停止";
+  if (code == "HTTP_COMMAND_INVALID") return "算法调用请求无效";
+  if (code == "HTTP_START_FAILED") return "算法启动请求失败";
+  const auto detail = lowercase(code + " " + reason);
+  if (detail.find("busy") != std::string::npos) return "算法服务繁忙";
+  if (detail.find("timeout") != std::string::npos ||
+      detail.find("timed out") != std::string::npos) return "算法调用超时";
+  if (detail.find("reject") != std::string::npos) return "算法请求被拒绝";
+  return "算法调用失败";
+}
 
 double normalize_degrees(double degrees) {
   double normalized = std::fmod(degrees, 360.0);
@@ -135,8 +190,13 @@ void PlatformEventAdapter::publish_error_event(const Event& event,
                                                const std::string& identifier,
                                                const std::string& name,
                                                const std::string& error) {
+  const auto& reason = event.reason ? *event.reason : error;
+  const auto message = !event.reason ? action_error_message(identifier, name, reason) :
+      identifier == "charge.error" ? action_error_message(identifier, event.message, reason) :
+      event.message;
   std::vector<PlatformActionEventPublisher::Field> output_data{
-      PlatformActionEventPublisher::field("error", "错误信息", "text", error)};
+      PlatformActionEventPublisher::field("message", "中文说明", "text", message),
+      PlatformActionEventPublisher::field("reason", "失败原因", "text", reason)};
   if (!event.alarm_type.empty()) {
     output_data.push_back(PlatformActionEventPublisher::field(
         "alarm_type", "报警类型", "text", event.alarm_type));
@@ -393,8 +453,9 @@ void PlatformEventAdapter::publish_algorithm_error(const Event& event) {
                                            event.algorithm_name),
        PlatformActionEventPublisher::field("request_id", "请求ID", "text", event.algorithm_request_id),
        PlatformActionEventPublisher::field("error_code", "错误码", "text", event.algorithm_error_code),
-       PlatformActionEventPublisher::field("error_message", "错误信息", "text",
-                                           event.algorithm_error_message)});
+       PlatformActionEventPublisher::field("message", "中文说明", "text",
+           algorithm_error_message(event.algorithm_error_code, event.algorithm_error_message)),
+       PlatformActionEventPublisher::field("reason", "失败原因", "text", event.algorithm_error_message)});
 }
 
 void PlatformEventAdapter::publish_wait_start(const Event& event) {
@@ -866,7 +927,7 @@ void PlatformEventAdapter::publish_route_failure(const Event& event, const std::
       PlatformActionEventPublisher::field("message", "中文说明", "text",
                                           message),
       PlatformActionEventPublisher::field("reason_code", "失败码", "text", event.reason_code),
-      PlatformActionEventPublisher::field("reason", "失败原因", "text", event.message),
+      PlatformActionEventPublisher::field("reason", "失败原因", "text", event.reason.value_or(event.message)),
       PlatformActionEventPublisher::field("source_event", "失败来源", "text", event.source_event),
       PlatformActionEventPublisher::field("navigation_stop_confirmed", "导航停车已确认", "boolean",
                                           navigation_stop_confirmed ? "true" : "false")});
@@ -909,9 +970,18 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
       publish_navigation_complete(arrival);
       break;
     }
-    case OutputEventKind::NavigationFailed:
-      publish_error_event(event, "move.error", "导航失败", event.message);
+    case OutputEventKind::NavigationFailed: {
+      if (event.reason) {
+        publish_error_event(event, "move.error", "导航失败", *event.reason);
+      } else {
+        Event localized = event;
+        const auto error = describe_navigation_error(event.message);
+        localized.message = error.message;
+        localized.reason = error.reason;
+        publish_error_event(localized, "move.error", "导航失败", error.reason);
+      }
       break;
+    }
     case OutputEventKind::NumericAlgorithmCompleted: publish_call_num_algo_complete(event); break;
     case OutputEventKind::WaitStarted: publish_wait_start(event); break;
     case OutputEventKind::WaitCompleted: publish_wait_complete(event); break;
@@ -958,8 +1028,11 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
     case OutputEventKind::RouteCancelledByOperator: publish_task_cancelled(); break;
     case OutputEventKind::RouteCompleted: publish_task_complete(event); break;
     case OutputEventKind::RouteValidationFailed:
-      if (report_) report_("task.error", "巡检启动失败", "error",
-                          {{"message", {}, {}, "Waypoint passability validation failed", {}}});
+      publish_action_event(event, "task.error", "巡检启动失败", "error",
+          {PlatformActionEventPublisher::field("message", "中文说明", "text",
+                                               "航点可达性校验失败，巡检启动失败"),
+           PlatformActionEventPublisher::field("reason_code", "失败码", "text", "ROUTE_VALIDATION_FAILED"),
+           PlatformActionEventPublisher::field("reason", "失败原因", "text", event.reason.value_or(""))});
       break;
   }
 }

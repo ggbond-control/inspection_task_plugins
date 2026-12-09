@@ -568,7 +568,8 @@ void GimbalTaskExecutor::on_execute_gimbal_setting(const Event& event) {
     fields.push_back(event_field("applied", "生效设置", "json", Json::writeString(writer, applied)));
   } else {
     if (reason.empty()) reason = "gimbal rejected the camera setting";
-    fields.push_back(event_field("error", "错误信息", "text", reason));
+    fields.push_back(event_field("message", "中文说明", "text", name + "失败"));
+    fields.push_back(event_field("reason", "失败原因", "text", reason));
   }
   publish_(event, type + (success ? ".complete" : ".error"),
                                 name + (success ? "完成" : "失败"), success ? "info" : "error", fields);

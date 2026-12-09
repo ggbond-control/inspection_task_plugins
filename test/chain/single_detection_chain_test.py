@@ -335,8 +335,12 @@ class SingleDetectionChain(unittest.TestCase):
                                trigger_timeout_seconds=30)
                     self.until(lambda: len(self.nav) == self.base_nav + 2, 3)
                     self.completed()
-                    errors = [f.value for e in events if e.identifier == 'atmospheric_alarm.error'
-                              for f in e.output_data if f.identifier == 'error']
+                    alarm_errors = [{f.identifier: f.value for f in e.output_data}
+                                    for e in events if e.identifier == 'atmospheric_alarm.error']
+                    errors = [fields['reason'] for fields in alarm_errors]
+                    for fields in alarm_errors:
+                        self.assertEqual(fields['message'], '单点检测失败')
+                        self.assertNotIn('error', fields)
                     self.assertIn('No valid sensor sample received', errors)
                     self.assertNotIn('Single-point detection timed out', errors)
                     self.assertIn('Detection monitor/output stop not confirmed', errors)
