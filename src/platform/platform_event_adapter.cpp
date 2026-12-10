@@ -1013,6 +1013,22 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
     case OutputEventKind::AlarmDetectionCompleted: publish_alarm_detection_complete(event); break;
     case OutputEventKind::MultiWaypointCompleted:
     case OutputEventKind::MultiWaypointFailed: {
+      if (kind == OutputEventKind::MultiWaypointFailed &&
+          (event.reason_code == "MULTI_WAYPOINT_STOP_FAILED" ||
+           event.reason_code == "MULTI_WAYPOINT_STOP_TIMEOUT")) {
+        const auto* message = event.reason_code == "MULTI_WAYPOINT_STOP_TIMEOUT" ?
+            "跨航点任务停止超时，巡检继续执行" : "跨航点任务停止失败，巡检继续执行";
+        publish_action_event(event, "multi_waypoint_failed", "跨航点任务停止告警", "warning", {
+            PlatformActionEventPublisher::field("message", "中文说明", "text", message),
+            PlatformActionEventPublisher::field("reason_code", "失败码", "text", event.reason_code),
+            PlatformActionEventPublisher::field("reason", "失败原因", "text",
+                                                event.reason.value_or(event.message)),
+            PlatformActionEventPublisher::field("task_id", "子任务ID", "integer",
+                                                std::to_string(event.task_id)),
+            PlatformActionEventPublisher::field("waypoint_id", "航点ID", "integer",
+                                                std::to_string(event.waypoint_id))});
+        break;
+      }
       const auto task = context_.task(event.task_id);
       if (!task || task->task_type != "capture") break;
       if (kind == OutputEventKind::MultiWaypointCompleted) {
