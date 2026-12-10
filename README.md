@@ -75,6 +75,9 @@ colcon test-result --verbose
    - **新健康检查**：通过 `ctx.health_hooks()` 调用 `register_module`、`report_module_health` 或在严重异常时调用 `fail_route(...)`。
 2. **导出与声明**：在源文件末尾使用 `PLUGINLIB_EXPORT_CLASS(inspection_task_plugins::YourPlugin, inspection_task_hub::ITaskPlugin)` 导出，并在 `plugins.xml` 中新增 `<class>` 条目。
 3. **加入编译与测试**：将新源文件加入 `CMakeLists.txt`（默认已链接 `inspection_task_hub::task_hub_plugin_api`），并在 `test/` 中补充单元测试或链路测试。
+4. **并发与回调组底线（避免阻塞协调器或自死锁）**：
+   - **禁止在 `execute()` / `poll()` 中同步阻塞**：`task_hub` 调度器调用 `execute()` / `poll()` / `cancel()` 时会持有协调器路线锁（耗时超过 `200ms` 会触发 `Slow task executor` 告警）。需要等待外部服务或结果的动作，请采用 `execute()` 异步发送（推荐复用 `RouteServiceFuture`）+ `poll()` 非阻塞检查（`wait_for(0s)`）+ `cancel()` / `on_pause()` 清理的模式（参考 `TriggerTask`、`ServiceTopic`、`MotionCommand`），或放入插件自有后台工作线程，避免占用协调器锁与 executor 线程。
+   - **避免使用节点默认互斥回调组**：插件创建 ROS 客户端或订阅时，应通过 `ctx.reentrant_callback_group()`（或插件自建 `Reentrant` 回调组）绑定回调组，禁止在默认 `MutuallyExclusive` 回调组上同步 `wait_for`，防止自身或其它同组回调无法被调度而死锁。
 
 ### 添加新平台输出（`IPlatformSink`）
 
