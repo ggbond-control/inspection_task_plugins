@@ -400,7 +400,9 @@ void CaptureTaskExecutor::on_execute_multi_waypoint_capture(const Event& event) 
     return;
   }
 
-  if (!hooks_.multi_waypoint.is_current(event.task_id, event.execution_id)) return;
+  // Route failure dispatches cleanup after the route has become terminal.
+  if (!hooks_.multi_waypoint.is_current(event.task_id, event.execution_id) &&
+      !hooks_.multi_waypoint.stop_requested(event.task_id, event.execution_id)) return;
   const auto goal = hooks_.capture_goals.get(event.task_id);
   if (!goal) {
     log_action_rx("CaptureMedia", "task_id=" + std::to_string(event.task_id) +

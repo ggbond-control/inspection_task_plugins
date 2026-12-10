@@ -304,6 +304,8 @@ void register_gimbal_config(const RegisterConfig& add) {
   setting.consumes_data = true;
   setting.supports_multi_waypoint = false;
   setting.execution.event_type = "execute_gimbal_setting";
+  setting.execution.runtime_timeout = true;
+  setting.execution.restart_after_pause = true;
   setting.execution.prepare = [](const TaskDef& task, const RouteDef&, const WaypointDef& waypoint,
                                  Event& event) {
     event.frame_id = waypoint.frame_id;

@@ -3,6 +3,8 @@
 #include <cmath>
 #include <deque>
 #include <iomanip>
+#include <mutex>
+#include <optional>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <control_msgs/action/follow_joint_trajectory.hpp>
@@ -16,6 +18,7 @@
 #include "executors/manual_focus_calibration.hpp"
 #include "executors/gimbal_pose_resolver.hpp"
 #include "app/action_goal_utils.hpp"
+#include "app/route_service_future.hpp"
 #include "plugins/task_plugin.hpp"
 
 namespace inspection_task_plugins {
@@ -26,6 +29,9 @@ class GimbalTaskExecutor final : public ITaskExecutor, public ITaskPlugin {
  public:
   std::vector<TaskExecutorRoute> routes() const override;
   void execute(const Event& event, ExecutorContext& context) override;
+  void poll() override;
+  void cancel() override;
+  void on_pause() override { cancel(); }
   void initialize(TaskPluginContext& context) override;
 
  private:
@@ -46,7 +52,18 @@ class GimbalTaskExecutor final : public ITaskExecutor, public ITaskPlugin {
   std::mutex action_future_mutex_;
   std::vector<std::shared_future<GoalHandleFollowJointTrajectory::SharedPtr>> gimbal_goal_futures_;
   rclcpp_action::Client<FollowJointTrajectory>::SharedPtr gimbal_action_client_;
-  rclcpp::Client<rcl_interfaces::srv::SetParametersAtomically>::SharedPtr gimbal_settings_client_;
+  using SettingService = rcl_interfaces::srv::SetParametersAtomically;
+  struct PendingSetting {
+    Event event;
+    std::chrono::steady_clock::time_point deadline;
+    std::string name;
+    Json::Value applied;
+    SettingService::Request::SharedPtr parameters;
+    std::optional<RouteServiceFuture<SettingService>> request;
+  };
+  rclcpp::Client<SettingService>::SharedPtr gimbal_settings_client_;
+  std::mutex pending_setting_mutex_;
+  std::optional<PendingSetting> pending_setting_;
   std::string gimbal_odometry_topic_;
   double gimbal_odometry_timeout_seconds_{1.0};
   std::string gimbal_map_relations_file_;
@@ -65,6 +82,8 @@ class GimbalTaskExecutor final : public ITaskExecutor, public ITaskPlugin {
   void dispatch_gimbal_task(const Event& event, const GimbalOdometrySample* sample);
   void on_execute_gimbal_task(const Event& event);
   void on_execute_gimbal_setting(const Event& event);
+  void try_send_setting(PendingSetting& pending);
+  void finish_setting(const PendingSetting& pending, bool success, std::string reason);
 };
 
 namespace {
@@ -515,10 +534,9 @@ void GimbalTaskExecutor::dispatch_gimbal_task(
 }
 
 void GimbalTaskExecutor::on_execute_gimbal_setting(const Event& event) {
-  using Service = rcl_interfaces::srv::SetParametersAtomically;
   const auto& type = event.task_type;
   const auto& setting = std::any_cast<const GimbalSetting&>(event.plugin_payload);
-  auto request = std::make_shared<Service::Request>();
+  auto request = std::make_shared<SettingService::Request>();
   Json::Value applied(Json::objectValue);
   std::string name;
   if (type == "set_gimbal_fill_light") {
@@ -539,40 +557,77 @@ void GimbalTaskExecutor::on_execute_gimbal_setting(const Event& event) {
     }
   }
 
+  PendingSetting pending{event,
+      std::chrono::steady_clock::now() + std::chrono::seconds(event.timeout_seconds),
+      std::move(name), std::move(applied), std::move(request), {}};
+  try {
+    std::lock_guard<std::mutex> lock(pending_setting_mutex_);
+    try_send_setting(pending);
+    pending_setting_.emplace(std::move(pending));
+  } catch (const std::exception& error) {
+    finish_setting(pending, false, error.what());
+  }
+}
+
+void GimbalTaskExecutor::try_send_setting(PendingSetting& pending) {
+  if (!pending.request && gimbal_settings_client_->service_is_ready()) {
+    pending.request.emplace(gimbal_settings_client_, pending.parameters);
+  }
+}
+
+void GimbalTaskExecutor::poll() {
+  std::optional<PendingSetting> finished;
   bool success = false;
   std::string reason;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(event.timeout_seconds);
-  try {
-    if (!gimbal_settings_client_->wait_for_service(1s)) {
-      reason = "gimbal camera settings service unavailable";
-    } else {
-      auto pending = gimbal_settings_client_->async_send_request(request);
-      if (pending.wait_until(deadline) != std::future_status::ready) {
-        gimbal_settings_client_->remove_pending_request(pending);
-        reason = "gimbal camera setting timed out before readback confirmation";
+  {
+    std::lock_guard<std::mutex> lock(pending_setting_mutex_);
+    if (!pending_setting_) return;
+    auto& pending = *pending_setting_;
+    try {
+      if (pending.request && pending.request->wait_for(0s) == std::future_status::ready) {
+        const auto response = pending.request->get();
+        success = response && response->result.successful;
+        reason = response ? response->result.reason : "gimbal camera settings service returned no response";
+      } else if (std::chrono::steady_clock::now() >= pending.deadline) {
+        reason = pending.request ? "gimbal camera setting timed out before readback confirmation"
+                                 : "gimbal camera settings service unavailable before deadline";
       } else {
-        const auto response = pending.get();
-        success = response->result.successful;
-        reason = response->result.reason;
+        try_send_setting(pending);
+        return;
       }
+    } catch (const std::exception& error) {
+      reason = error.what();
     }
-  } catch (const std::exception& error) {
-    reason = error.what();
+    pending.request.reset();
+    finished = std::move(pending_setting_);
+    pending_setting_.reset();
   }
+  finish_setting(*finished, success, std::move(reason));
+}
+
+void GimbalTaskExecutor::cancel() {
+  std::lock_guard<std::mutex> lock(pending_setting_mutex_);
+  pending_setting_.reset();
+}
+
+void GimbalTaskExecutor::finish_setting(
+    const PendingSetting& pending, bool success, std::string reason) {
+  const auto& event = pending.event;
+  const auto& name = pending.name;
   std::vector<PluginEventField> fields{
       event_field("task_id", "动作ID", "integer", std::to_string(event.task_id)),
       event_field("waypoint_id", "航点ID", "integer", std::to_string(event.waypoint_id))};
   if (success) {
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "";
-    fields.push_back(event_field("applied", "生效设置", "json", Json::writeString(writer, applied)));
+    fields.push_back(event_field("applied", "生效设置", "json", Json::writeString(writer, pending.applied)));
   } else {
     if (reason.empty()) reason = "gimbal rejected the camera setting";
     fields.push_back(event_field("message", "中文说明", "text", name + "失败"));
     fields.push_back(event_field("reason", "失败原因", "text", reason));
   }
-  publish_(event, type + (success ? ".complete" : ".error"),
-                                name + (success ? "完成" : "失败"), success ? "info" : "error", fields);
+  publish_(event, event.task_type + (success ? ".complete" : ".error"),
+           name + (success ? "完成" : "失败"), success ? "info" : "error", fields);
   result_(event, success, reason);
 }
 

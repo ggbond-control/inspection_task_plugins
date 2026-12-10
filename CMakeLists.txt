@@ -75,6 +75,14 @@ install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINA
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(nav2_msgs REQUIRED)
+  ament_add_gtest(async_task_service_test test/unit/async_task_service_test.cpp
+    ENV ROS_DOMAIN_ID=190 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+        RMW_IMPLEMENTATION=rmw_fastrtps_cpp)
+  target_include_directories(async_task_service_test PRIVATE include)
+  ament_target_dependencies(async_task_service_test pluginlib rclcpp rclcpp_action rcl_interfaces std_srvs nav2_msgs)
+  target_link_libraries(async_task_service_test inspection_task_hub::task_hub_core)
+  add_dependencies(async_task_service_test inspection_task_plugins)
   ament_add_gtest(localization_loss_test test/unit/localization_loss_test.cpp)
   target_include_directories(localization_loss_test PRIVATE include)
   ament_target_dependencies(localization_loss_test diagnostic_msgs)
