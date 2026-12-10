@@ -122,7 +122,9 @@ bool algorithm_deadline_expired(std::chrono::steady_clock::time_point deadline) 
 
 AlgorithmTaskExecutor::AlgorithmTaskExecutor(TaskPluginContext& context, CaptureTaskExecutor& capture)
     : node_(context.node()), hooks_(context.media_task_hooks()), events_(context.media_event_hooks()),
-      log_(context.log_event_callback()), result_(context.task_result_callback()), capture_(capture) {}
+      active_route_execution_id_(context.health_hooks().active_route_execution_id),
+      log_(context.log_event_callback()),
+      result_(context.task_result_callback()), capture_(capture) {}
 
 void AlgorithmTaskExecutor::finish_task(
     Event event, bool success, const std::string& error, bool retry_allowed) {
@@ -610,6 +612,17 @@ std::string AlgorithmTaskExecutor::stop_algorithm_mqtt_request(const Event& even
 
 void AlgorithmTaskExecutor::on_algorithm_session_event(
     const inspection_interfaces::msg::AlgorithmSessionEvent::SharedPtr msg) {
+  // Look up the route before locking sessions. Route cleanup may stop sessions under the coordinator lock.
+  if (msg->event_type == "RECOVERED") {
+    const auto route_id = active_route_execution_id_();
+    const auto task = route_id && !route_id->empty() ?
+        hooks_.task_definition(msg->task_id) : std::nullopt;
+    if (!task || task->task_type != "call_algorithm" || active_route_execution_id_() != route_id) {
+      RCLCPP_WARN(node_.get_logger(), "Ignoring recovered algorithm request %s outside the active route",
+                  msg->request_id.c_str());
+      return;
+    }
+  }
   AlgorithmSession session;
   {
     std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
@@ -618,6 +631,7 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
       AlgorithmSession recovered;
       recovered.task_id = msg->task_id;
       recovered.streaming = msg->streaming;
+      recovered.recovered = true;
       recovered.request_id = msg->request_id;
       recovered.algo_name = msg->algorithm_code;
       recovered.last_sequence = msg->last_sequence;
@@ -632,9 +646,8 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
     }
     it->second.last_sequence = msg->last_sequence;
     session = it->second;
-    const bool http_failed = msg->event_type == "ERROR" && msg->state == "FAILED" &&
-        (msg->error_code == "RESULT_TIMEOUT" || msg->error_code.rfind("HTTP_", 0) == 0);
-    if (msg->event_type == "COMPLETED" || msg->event_type == "OUTBOX_DRAINED" || http_failed) {
+    if (msg->event_type == "COMPLETED" || msg->event_type == "OUTBOX_DRAINED" ||
+        msg->event_type == "ERROR") {
       algorithm_sessions_.erase(it);
     }
   }
@@ -668,7 +681,7 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
       event.algorithm_error_code = timed_out ? "ALGORITHM_TIMEOUT" : "ALGORITHM_STOPPED";
       if (msg->reason == "algorithm_busy") event.algorithm_error_code = "ALGORITHM_BUSY";
       event.algorithm_error_message = "Algorithm stopped: " + msg->reason;
-      if (session.execution_id != 0) {
+      if (session.execution_id != 0 || session.recovered) {
         events_.algorithm_error(event);
         finish_task(event, false, event.algorithm_error_message, retry_allowed);
       }

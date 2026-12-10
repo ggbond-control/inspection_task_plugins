@@ -89,6 +89,12 @@ if(BUILD_TESTING)
   target_include_directories(thermal_camera_status_test PRIVATE include)
   target_link_libraries(thermal_camera_status_test inspection_task_plugins inspection_task_hub::task_hub_plugin_api)
   ament_target_dependencies(thermal_camera_status_test rclcpp diagnostic_msgs)
+  ament_add_gtest(monitor_stop_test test/unit/monitor_stop_test.cpp
+    ENV ROS_DOMAIN_ID=189 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+        RMW_IMPLEMENTATION=rmw_fastrtps_cpp)
+  target_include_directories(monitor_stop_test PRIVATE include)
+  target_link_libraries(monitor_stop_test inspection_task_plugins)
+  ament_target_dependencies(monitor_stop_test rclcpp rcl_interfaces diagnostic_msgs std_srvs)
   foreach(sensor_test IN ITEMS atmospheric_monitor_test ultrahigh_monitor_test alarm_rearm_smoke_test smoke_alarm_metadata_test)
     add_executable(${sensor_test} test/unit/${sensor_test}.cpp)
     target_include_directories(${sensor_test} PRIVATE include)

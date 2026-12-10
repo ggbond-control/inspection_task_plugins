@@ -29,7 +29,7 @@ bool GasMonitor::start() {
 
 GasMonitor::StartResult GasMonitor::start_once() {
   if (!node_ || !start_client_) {
-    RCLCPP_ERROR(node_->get_logger(), "GasMonitor: node or start_client is null");
+    RCLCPP_ERROR(rclcpp::get_logger("GasMonitor"), "GasMonitor: node or start_client is null");
     return StartResult::FAILURE;
   }
 
@@ -103,7 +103,7 @@ bool GasMonitor::start_with_retry(size_t max_attempts) {
 
 bool GasMonitor::stop() {
   if (!node_ || !stop_client_) {
-    RCLCPP_ERROR(node_->get_logger(), "GasMonitor: node or stop_client is null");
+    RCLCPP_ERROR(rclcpp::get_logger("GasMonitor"), "GasMonitor: node or stop_client is null");
     return false;
   }
 
@@ -117,18 +117,20 @@ bool GasMonitor::stop() {
 
   auto timeout = std::chrono::duration<double>(service_timeout_);
   if (future.wait_for(timeout) != std::future_status::ready) {
+    stop_client_->remove_pending_request(future);
     RCLCPP_WARN(node_->get_logger(), "GasMonitor: service %s/stop timeout", prefix_.c_str());
     return false;
   }
 
   const auto resp = future.get();
-  if (resp->success) {
+  if (resp && resp->success) {
     started_ = false;
-  } else {
-    RCLCPP_WARN(node_->get_logger(), "GasMonitor: %s/stop failed: %s",
-                prefix_.c_str(), resp->message.c_str());
+    return true;
   }
-  return resp->success;
+
+  RCLCPP_WARN(node_->get_logger(), "GasMonitor: %s/stop failed: %s",
+              prefix_.c_str(), resp ? resp->message.c_str() : "empty response");
+  return false;
 }
 
 void GasMonitor::set_status_callback(StatusCallback callback) {

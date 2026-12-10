@@ -103,7 +103,7 @@ bool ThermalCameraMonitor::configure(const ThermalAlarmConfig& config, std::stri
 bool ThermalCameraMonitor::start() {
   const bool was_started = started_;
   if (!node_ || !start_client_) {
-    RCLCPP_ERROR(node_->get_logger(), "ThermalCameraMonitor: node or start_client is null");
+    RCLCPP_ERROR(rclcpp::get_logger("ThermalCameraMonitor"), "ThermalCameraMonitor: node or start_client is null");
     return false;
   }
 
@@ -117,6 +117,7 @@ bool ThermalCameraMonitor::start() {
 
   auto timeout = std::chrono::duration<double>(service_timeout_);
   if (future.wait_for(timeout) != std::future_status::ready) {
+    start_client_->remove_pending_request(future);
     RCLCPP_WARN(node_->get_logger(), "ThermalCameraMonitor: service %s/start timeout", prefix_.c_str());
     return false;
   }
@@ -168,7 +169,7 @@ bool ThermalCameraMonitor::start_with_retry(size_t max_attempts) {
 
 bool ThermalCameraMonitor::stop() {
   if (!node_ || !stop_client_) {
-    RCLCPP_ERROR(node_->get_logger(), "ThermalCameraMonitor: node or stop_client is null");
+    RCLCPP_ERROR(rclcpp::get_logger("ThermalCameraMonitor"), "ThermalCameraMonitor: node or stop_client is null");
     return false;
   }
 
@@ -182,18 +183,20 @@ bool ThermalCameraMonitor::stop() {
 
   auto timeout = std::chrono::duration<double>(service_timeout_);
   if (future.wait_for(timeout) != std::future_status::ready) {
+    stop_client_->remove_pending_request(future);
     RCLCPP_WARN(node_->get_logger(), "ThermalCameraMonitor: service %s/stop timeout", prefix_.c_str());
     return false;
   }
 
   const auto resp = future.get();
-  if (resp->success) {
+  if (resp && resp->success) {
     started_ = false;
-  } else {
-    RCLCPP_WARN(node_->get_logger(), "ThermalCameraMonitor: %s/stop failed: %s",
-                prefix_.c_str(), resp->message.c_str());
+    return true;
   }
-  return resp->success;
+
+  RCLCPP_WARN(node_->get_logger(), "ThermalCameraMonitor: %s/stop failed: %s",
+              prefix_.c_str(), resp ? resp->message.c_str() : "empty response");
+  return false;
 }
 
 void ThermalCameraMonitor::set_status_callback(StatusCallback callback) {

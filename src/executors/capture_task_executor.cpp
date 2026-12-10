@@ -77,8 +77,8 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
   }
 
   const bool background = event.task_command_phase == TaskCommandPhase::Start;
-  const auto& client = event.use_camera_settings ? camera_settings_capture_client_ : capture_action_client_;
-  if (!client->wait_for_action_server(1s)) {
+  const auto& action_client = client(event.use_camera_settings);
+  if (!action_client->wait_for_action_server(1s)) {
     const std::string reason = capture_action_name_ +
         (event.use_camera_settings ? "_with_camera_settings" : "") + " action server unavailable";
     log_action_rx("CaptureMedia", "server_unavailable task_id=" + std::to_string(event.task_id));
@@ -120,11 +120,10 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
   auto send_goal_options = rclcpp_action::Client<CaptureMedia>::SendGoalOptions();
   send_goal_options.goal_response_callback =
       [this, task_id = event.task_id, event, background](const GoalHandleCaptureMedia::SharedPtr& goal_handle) {
-        const auto& client = event.use_camera_settings ?
-            camera_settings_capture_client_ : capture_action_client_;
+        const auto& action_client = client(event.use_camera_settings);
         if (background &&
             !hooks_.multi_waypoint.is_current(task_id, event.execution_id)) {
-          if (goal_handle) client->async_cancel_goal(goal_handle);
+          if (goal_handle) action_client->async_cancel_goal(goal_handle);
           return;
         }
         if (!goal_handle) {
@@ -144,11 +143,11 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
         log_action_rx("CaptureMedia", "goal_response task_id=" + std::to_string(task_id) + ", accepted=true");
         hooks_.capture_goals.set(task_id, goal_handle);
         const auto task = hooks_.task_definition(task_id);
-        if (task.has_value() && task->multi_waypoint) {
+        if (background || (task && task->multi_waypoint)) {
           hooks_.capture_goals.mark_multi_waypoint(task_id);
           // The end waypoint may be reached before the server accepts the start goal.
           if (hooks_.multi_waypoint.stop_requested(task_id, event.execution_id)) {
-            client->async_cancel_goal(goal_handle);
+            action_client->async_cancel_goal(goal_handle);
           }
         }
         hooks_.record_progress("capture_goal_sent");
@@ -156,12 +155,14 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
 
   send_goal_options.result_callback =
       [this, task_id = event.task_id, event, background](const GoalHandleCaptureMedia::WrappedResult& result) {
-        if (background)
+        bool multi_waypoint_capture = false;
+        if (background) {
           hooks_.capture_goals.erase_if(task_id, result.goal_id);
-        if (background &&
-            !hooks_.multi_waypoint.is_current(task_id, event.execution_id)) return;
-        const bool multi_waypoint_capture = hooks_.capture_goals.is_multi_waypoint(task_id);
-        hooks_.capture_goals.erase(task_id);
+          if (!hooks_.multi_waypoint.is_current(task_id, event.execution_id)) return;
+        } else {
+          multi_waypoint_capture = hooks_.capture_goals.is_multi_waypoint(task_id);
+          hooks_.capture_goals.erase(task_id);
+        }
         log_action_rx(
             "CaptureMedia",
             "result task_id=" + std::to_string(task_id) +
@@ -184,7 +185,8 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
             events_.capture_complete(complete_event);
             hooks_.multi_waypoint.stopped(task_id, event.execution_id);
           } else {
-            const auto error = result.result ? result.result->error_message : "Capture action failed";
+            const auto error = result.result && !result.result->error_message.empty() ?
+                result.result->error_message : "Capture action failed";
             if (hooks_.multi_waypoint.stop_requested(task_id, event.execution_id)) {
               hooks_.multi_waypoint.stop_failed(task_id, event.execution_id, error);
             } else {
@@ -250,7 +252,7 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
   {
     std::lock_guard<std::mutex> lk(action_future_mutex_);
     prune_ready_futures(capture_goal_futures_);
-    capture_goal_futures_.push_back(client->async_send_goal(goal, send_goal_options));
+    capture_goal_futures_.push_back(action_client->async_send_goal(goal, send_goal_options));
   }
   RCLCPP_INFO(
       node_.get_logger(),
@@ -380,126 +382,35 @@ void CaptureTaskExecutor::request_alarm_snapshot(const AlarmEvent& alarm, uint32
 }
 
 void CaptureTaskExecutor::on_execute_multi_waypoint_capture(const Event& event) {
-  if (!rclcpp::ok()) {
+  if (!rclcpp::ok()) return;
+
+  bool start = event.task_command_phase != TaskCommandPhase::Stop;
+  const auto command = event.message.find("command=");
+  if (command != std::string::npos) {
+    const auto value_begin = command + 8;
+    const auto value_end = event.message.find(' ', value_begin);
+    start = event.message.substr(value_begin, value_end - value_begin) == "start";
+  }
+  if (start) {
+    Event capture = event;
+    capture.task_command_phase = TaskCommandPhase::Start;
+    capture.capture_mode = "video";
+    capture.recording_seconds = 0;
+    on_execute_capture_task(capture);
     return;
   }
 
-  // 从事件中解析是开始还是停止
-  std::string message = event.message;
-  bool start_command = true;  // 默认开始
-
-  size_t cmd_pos = message.find("command=");
-  if (cmd_pos != std::string::npos) {
-    size_t start = cmd_pos + 8;
-    size_t end = message.find(' ', start);
-    if (end == std::string::npos) end = message.length();
-    std::string command = message.substr(start, end - start);
-    start_command = (command == "start");
-  }
-
-  if (!capture_action_client_->wait_for_action_server(1s)) {
-    log_action_rx("CaptureMedia", "server_unavailable task_id=" + std::to_string(event.task_id));
+  if (!hooks_.multi_waypoint.is_current(event.task_id, event.execution_id)) return;
+  const auto goal = hooks_.capture_goals.get(event.task_id);
+  if (!goal) {
+    log_action_rx("CaptureMedia", "task_id=" + std::to_string(event.task_id) +
+        ", no active goal to cancel");
+    hooks_.multi_waypoint.stopped(event.task_id, event.execution_id);
     return;
   }
 
-  CaptureMedia::Goal goal;
-  goal.task_id = event.task_id;
-  goal.mode = "video";
-  goal.camera_type = event.camera_type;
-
-  if (start_command) {
-    // 开始持续录像
-    goal.recording_seconds = 0;  // 0 表示持续录像
-    goal.start_recording = true;
-    goal.photo_count = 0;
-    goal.photo_interval_seconds = 0.0;
-    goal.focal_length = 0.0;
-    goal.zoom_level = 0.0;
-
-    log_action_tx("CaptureMedia",
-        "task_id=" + std::to_string(event.task_id) +
-        ", mode=video, start_recording=true" +
-        ", waypoint_id=" + std::to_string(event.waypoint_id));
-
-    auto send_goal_options = rclcpp_action::Client<CaptureMedia>::SendGoalOptions();
-
-    send_goal_options.goal_response_callback =
-        [this, task_id = event.task_id](
-            const GoalHandleCaptureMedia::SharedPtr& goal_handle) {
-          if (!goal_handle) {
-            log_action_rx("CaptureMedia",
-                "goal_response task_id=" + std::to_string(task_id) + ", accepted=false");
-            hooks_.record_progress("video_record_goal_rejected");
-            return;
-          }
-          log_action_rx("CaptureMedia",
-              "goal_response task_id=" + std::to_string(task_id) + ", accepted=true");
-          hooks_.capture_goals.set(task_id, goal_handle);
-          hooks_.capture_goals.mark_multi_waypoint(task_id);
-          hooks_.record_progress("video_record_goal_sent");
-        };
-
-    send_goal_options.result_callback =
-        [this, task_id = event.task_id](
-            const GoalHandleCaptureMedia::WrappedResult& result) {
-          hooks_.capture_goals.erase(task_id);
-          log_action_rx("CaptureMedia",
-              "result task_id=" + std::to_string(task_id) +
-              ", code=" + std::string(result_code_to_cstr(result.code)) +
-              ", success=" + std::string((result.result && result.result->success) ? "true" : "false"));
-
-          if (result.code == rclcpp_action::ResultCode::CANCELED) {
-            log_action_rx("CaptureMedia",
-                "result task_id=" + std::to_string(task_id) + ", CANCELED");
-            // 通知 coordinator 录像已停止
-            hooks_.multi_waypoint.stopped(task_id, 0);
-            hooks_.record_progress("video_record_stopped");
-            return;
-          }
-
-          if (result.result && result.result->success) {
-            hooks_.record_progress("video_record_success");
-          } else {
-            std::string error = "CaptureMedia action failed";
-            if (result.result && !result.result->error_message.empty()) {
-              error += ": " + result.result->error_message;
-            }
-            log_action_rx("CaptureMedia", "result task_id=" + std::to_string(task_id) +
-                ", error=" + error);
-            hooks_.multi_waypoint.failed(task_id, error, 0);
-          }
-        };
-
-    send_goal_options.feedback_callback =
-        [this](GoalHandleCaptureMedia::SharedPtr,
-               const std::shared_ptr<const CaptureMedia::Feedback> feedback) {
-          RCLCPP_DEBUG(node_.get_logger(), "CaptureMedia feedback: state=%s, progress=%.1f",
-              feedback->state.c_str(), feedback->progress);
-        };
-
-    {
-      std::lock_guard<std::mutex> lk(action_future_mutex_);
-      prune_ready_futures(capture_goal_futures_);
-      capture_goal_futures_.push_back(capture_action_client_->async_send_goal(goal, send_goal_options));
-  }
-
-  } else {
-    // 停止录像：取消正在进行的录像 goal
-    auto goal_handle = hooks_.capture_goals.get(event.task_id);
-    if (goal_handle) {
-      log_action_tx("CaptureMedia",
-          "task_id=" + std::to_string(event.task_id) + ", CANCEL (stop)");
-      capture_action_client_->async_cancel_goal(goal_handle);
-    } else {
-      log_action_rx("CaptureMedia", "task_id=" + std::to_string(event.task_id) +
-          ", no active goal to cancel");
-    }
-    return;
-  }
-
-  RCLCPP_INFO(node_.get_logger(), "Sent CaptureMedia goal: task_id=%u, mode=video, start_recording=%s",
-              event.task_id, start_command ? "true" : "false");
-  hooks_.record_progress("video_record_goal_dispatch_requested");
+  log_action_tx("CaptureMedia", "task_id=" + std::to_string(event.task_id) + ", CANCEL (stop)");
+  client(event.use_camera_settings)->async_cancel_goal(goal);
 }
 
 std::vector<std::string> CaptureTaskExecutor::capture_single_detection_image(

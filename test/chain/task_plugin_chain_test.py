@@ -49,6 +49,7 @@ class TaskPluginChain(unittest.TestCase):
         self.addCleanup(self.node.destroy_node)
         calls, messages, events, properties = [], [], [], []
         arrivals, light_requests = [], []
+        remove_capture_on_arrival = False
 
         def trigger(_request, response):
             calls.append('trigger')
@@ -74,7 +75,13 @@ class TaskPluginChain(unittest.TestCase):
             return policy(request, response)
 
         def navigate(handle):
+            nonlocal capture
             arrivals.append(handle.request.pose.pose.position.x)
+            if remove_capture_on_arrival and capture:
+                # Start topology validation requires the provider. Remove it before task dispatch.
+                capture.destroy()
+                capture = None
+                time.sleep(.5)
             handle.succeed()
             return NavigateToPose.Result()
 
@@ -96,7 +103,7 @@ class TaskPluginChain(unittest.TestCase):
 
         capture = ActionServer(self.node, CaptureMedia, '/capture_media',
                                lambda _: CaptureMedia.Result(), goal_callback=reject_capture)
-        self.addCleanup(capture.destroy)
+        self.addCleanup(lambda: capture and capture.destroy())
         self.node.create_subscription(String, '/plugin_test/command',
                                       lambda msg: messages.append(msg.data), 10)
         self.node.create_subscription(PlatformEvent, '/platform/action_events', events.append, 100)
@@ -251,6 +258,23 @@ class TaskPluginChain(unittest.TestCase):
                     self.assertTrue(runtime_logs)
                     self.assertFalse(any('no active goal to cancel' in path.read_text()
                                          for path in runtime_logs if path.is_file()))
+                    remove_capture_on_arrival = True
+                    events.clear()
+                    arrivals.clear()
+                    previous_monitor_stops = log_path.read_text().count(stop_message)
+                    route['route']['name'] = 'unavailable_background_capture'
+                    route_path = base / 'unavailable_background_capture.yaml'
+                    response = start_route()
+                    self.assertTrue(response.success, response.message)
+                    self.until(lambda: any(event.identifier == 'video.error' for event in events))
+                    self.until(lambda: self.call(status, GetStatus.Request()).route_status.state == 3)
+                    self.until(lambda: any(event.identifier == 'task.complete' for event in events))
+                    self.until(lambda: log_path.read_text().count(stop_message) > previous_monitor_stops)
+                    self.assertEqual(arrivals, [0., 2.])
+                    errors = [event for event in events if event.identifier == 'video.error']
+                    self.assertEqual(len(errors), 1)
+                    self.assertTrue(any(field.identifier == 'reason' and 'unavailable' in field.value
+                                        for field in errors[0].output_data), errors[0].output_data)
                 except BaseException:
                     print(log_path.read_text(), flush=True)
                     raise

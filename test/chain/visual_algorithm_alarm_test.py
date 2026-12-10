@@ -19,7 +19,10 @@ import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rcl_interfaces.srv import SetParameters
 from inspection_interfaces.msg import AlgorithmResult, AlgorithmSessionEvent, PlatformEvent
-from inspection_interfaces.srv import AckAlgorithmResult
+from inspection_interfaces.srv import AckAlgorithmResult, StartRoute, ValidateRouteWaypoints
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
+from rclpy.action import ActionServer
 
 
 class VisualAlarmTest(unittest.TestCase):
@@ -49,6 +52,30 @@ class VisualAlarmTest(unittest.TestCase):
             response.accepted = True
             return response
 
+        def accept(_, response):
+            response.success = True
+            return response
+
+        def navigate(goal):
+            goal.succeed()
+            return NavigateToPose.Result()
+
+        def publish_odometry():
+            msg = Odometry()
+            msg.header.frame_id = 'map_000'
+            msg.header.stamp = node.get_clock().now().to_msg()
+            msg.pose.pose.orientation.w = 1.
+            odometry.publish(msg)
+
+        navigation = ActionServer(node, NavigateToPose, '/multi_map_navigate_to_pose', navigate)
+        odometry = node.create_publisher(Odometry, '/odometry_multi_maps', 10)
+        node.create_timer(.05, publish_odometry)
+        node.create_service(ValidateRouteWaypoints, '/validate_route_waypoints', accept)
+        def policy(request, response):
+            response.results = [SetParametersResult(successful=True)] * len(request.parameters)
+            return response
+
+        node.create_service(SetParameters, '/next_goal_policy', policy)
         node.create_service(SetParameters, '/alarm_aggregator_node/set_parameters', audio)
         node.create_service(SetParameters, '/light_manager/set_parameters', light)
         node.create_service(AckAlgorithmResult, '/algorithm_transport/ack_result', ack)
@@ -66,16 +93,17 @@ class VisualAlarmTest(unittest.TestCase):
             while time.monotonic() < deadline:
                 rclpy.spin_once(node, timeout_sec=.02)
 
-        def session(name, streaming=True, algorithm='cable'):
-            sessions.publish(AlgorithmSessionEvent(
-                event_type='RECOVERED', state='ACTIVE', request_id=name,
-                task_id=901, algorithm_code=algorithm, streaming=streaming))
+        def session(name, streaming=True, algorithm='cable', task_id=901, **overrides):
+            fields = dict(event_type='RECOVERED', state='ACTIVE', request_id=name,
+                          task_id=task_id, algorithm_code=algorithm, streaming=streaming)
+            sessions.publish(AlgorithmSessionEvent(**(fields | overrides)))
             spin()
 
-        def result(name, seq, exception, algorithm='cable', raw=None, url='', success=True):
+        def result(name, seq, exception, algorithm='cable', raw=None, url='', success=True,
+                   task_id=901):
             before = len(acks)
             results.publish(AlgorithmResult(
-                request_id=name, task_id=901, algorithm_code=algorithm, sequence=seq,
+                request_id=name, task_id=task_id, algorithm_code=algorithm, sequence=seq,
                 algorithm_result_json=raw if raw is not None else json.dumps(
                     {'existException': exception, 'imageUrl': url})))
             until(lambda: len(acks) > before)
@@ -85,6 +113,11 @@ class VisualAlarmTest(unittest.TestCase):
         def reported_results(request_id):
             return [event for event in platform_events
                     if event.identifier in {'algorithm.result', 'alert.algorithm.results'}
+                    and any(field.identifier == 'request_id' and field.value == request_id
+                            for field in event.output_data)]
+
+        def reported_errors(request_id):
+            return [event for event in platform_events if event.identifier == 'algorithm.error'
                     and any(field.identifier == 'request_id' and field.value == request_id
                             for field in event.output_data)]
 
@@ -117,6 +150,42 @@ class VisualAlarmTest(unittest.TestCase):
                     until(lambda: sessions.get_subscription_count() > 0 and
                           results.get_subscription_count() > 0, 20)
                     spin(.5)
+                    session('idle')
+                    result('idle', 1, 1, success=False)
+
+                    # Keep the route active while replaying transport sessions for a later task.
+                    route_path = Path(temp) / 'route.yaml'
+                    route_path.write_text(json.dumps({'route': {'name': 'algorithm_recovery',
+                        'waypoints': [{'id': 1, 'frame_id': 'map_000', 'position': [0, 0, 0],
+                                       'tasks': [{'id': 900, 'type': 'wait', 'duration': 90},
+                                                 {'id': 901, 'type': 'call_algorithm',
+                                                  'data': {'algo_name': 'cable', 'conf': .8}}]}]}}))
+                    start = node.create_client(StartRoute, '/start_route')
+                    self.assertTrue(start.wait_for_service(timeout_sec=5))
+                    future = start.call_async(StartRoute.Request(route_config_path=str(route_path)))
+                    until(future.done)
+                    self.assertTrue(future.result().success, future.result().message)
+
+                    session('stale', task_id=902)
+                    result('stale', 1, 1, task_id=902, success=False)
+
+                    session('error')
+                    session('error', event_type='ERROR', state='FAILED',
+                            error_code='STOP_UNCONFIRMED', error_message='no stop acknowledgement')
+                    until(lambda: len(reported_errors('error')) == 1)
+                    result('error', 1, 1, success=False)
+                    session('error', event_type='COMPLETED')
+                    self.assertEqual(len(reported_errors('error')), 1)
+
+                    session('timeout', streaming=False)
+                    session('timeout', streaming=False, event_type='COMPLETED',
+                            state='COMPLETED', reason='result_timeout')
+                    until(lambda: len(reported_errors('timeout')) == 1)
+                    self.assertTrue(any(field.identifier == 'error_code' and
+                                        field.value == 'ALGORITHM_TIMEOUT'
+                                        for field in reported_errors('timeout')[0].output_data))
+                    result('timeout', 1, 1, success=False)
+
                     session('stream')
                     result('stream', 1, 0)
                     result('stream', 2, None, raw='{broken', success=False)
@@ -229,6 +298,7 @@ class VisualAlarmTest(unittest.TestCase):
                         process.wait()
                     server.shutdown()
                     server.server_close()
+                    navigation.destroy()
                     node.destroy_node()
                     rclpy.shutdown()
 

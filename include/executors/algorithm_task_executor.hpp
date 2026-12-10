@@ -38,6 +38,7 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
   rclcpp::Node& node_;
   TaskPluginContext::MediaTaskHooks hooks_;
   TaskPluginContext::MediaEventHooks events_;
+  std::function<std::optional<std::string>()> active_route_execution_id_;
   TaskPluginContext::LogEvent log_;
   TaskPluginContext::TaskResult result_;
   void finish_task(Event event, bool success, const std::string& error, bool retry_allowed);
@@ -67,6 +68,7 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
     uint32_t task_id = 0;
     uint64_t execution_id = 0;
     bool streaming = false;
+    bool recovered = false;
     std::string request_id;
     std::string algo_name;
     uint32_t result_sequence = 0;
