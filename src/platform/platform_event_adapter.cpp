@@ -1011,33 +1011,45 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
     case OutputEventKind::AlgorithmStreamingResult: publish_algorithm_result(event, true); break;
     case OutputEventKind::AlarmDetectionStarted: publish_alarm_detection_start(event); break;
     case OutputEventKind::AlarmDetectionCompleted: publish_alarm_detection_complete(event); break;
-    case OutputEventKind::MultiWaypointCompleted:
-    case OutputEventKind::MultiWaypointFailed: {
-      if (kind == OutputEventKind::MultiWaypointFailed &&
-          (event.reason_code == "MULTI_WAYPOINT_STOP_FAILED" ||
-           event.reason_code == "MULTI_WAYPOINT_STOP_TIMEOUT")) {
-        const auto* message = event.reason_code == "MULTI_WAYPOINT_STOP_TIMEOUT" ?
-            "跨航点任务停止超时，巡检继续执行" : "跨航点任务停止失败，巡检继续执行";
-        publish_action_event(event, "multi_waypoint_failed", "跨航点任务停止告警", "warning", {
-            PlatformActionEventPublisher::field("message", "中文说明", "text", message),
-            PlatformActionEventPublisher::field("reason_code", "失败码", "text", event.reason_code),
-            PlatformActionEventPublisher::field("reason", "失败原因", "text",
-                                                event.reason.value_or(event.message)),
-            PlatformActionEventPublisher::field("task_id", "子任务ID", "integer",
-                                                std::to_string(event.task_id)),
-            PlatformActionEventPublisher::field("waypoint_id", "航点ID", "integer",
-                                                std::to_string(event.waypoint_id))});
-        break;
-      }
+    case OutputEventKind::MultiWaypointCompleted: {
       const auto task = context_.task(event.task_id);
-      if (!task || task->task_type != "capture") break;
-      if (kind == OutputEventKind::MultiWaypointCompleted) {
+      if (task && task->task_type == "capture") {
         Event capture_event = event;
         capture_event.capture_mode = "video";
         publish_capture_complete(capture_event);
-      } else {
-        publish_error_event(event, "video.error", "录像失败", event.message);
       }
+      break;
+    }
+    case OutputEventKind::MultiWaypointFailed: {
+      const bool stop_failed = event.reason_code == "MULTI_WAYPOINT_STOP_FAILED";
+      const bool stop_timed_out = event.reason_code == "MULTI_WAYPOINT_STOP_TIMEOUT";
+      if (!stop_failed && !stop_timed_out) {
+        if (event.task_type == "capture") {
+          Event capture_event = event;
+          capture_event.reason.reset();
+          publish_error_event(capture_event, "video.error", "录像失败",
+                              event.reason.value_or(event.message));
+          break;
+        }
+        if (event.task_type == "call_algorithm") break;
+      }
+      const auto* message = stop_timed_out ? "跨航点任务停止超时，巡检继续执行" :
+                            stop_failed ? "跨航点任务停止失败，巡检继续执行" : "跨航点任务执行失败";
+      OutputFields fields{
+          PlatformActionEventPublisher::field("message", "中文说明", "text", message),
+          PlatformActionEventPublisher::field("reason", "失败原因", "text",
+                                              event.reason.value_or(event.message)),
+          PlatformActionEventPublisher::field("task_id", "子任务ID", "integer",
+                                              std::to_string(event.task_id)),
+          PlatformActionEventPublisher::field("waypoint_id", "航点ID", "integer",
+                                              std::to_string(event.waypoint_id))};
+      if (!event.reason_code.empty()) {
+        fields.push_back(PlatformActionEventPublisher::field(
+            "reason_code", "失败码", "text", event.reason_code));
+      }
+      publish_action_event(event, "multi_waypoint_failed",
+                           stop_failed || stop_timed_out ? "跨航点任务停止告警" : "跨航点任务告警",
+                           "warning", fields);
       break;
     }
     case OutputEventKind::RoutePaused: publish_task_paused(); break;

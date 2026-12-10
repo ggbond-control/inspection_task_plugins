@@ -82,14 +82,12 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
     const std::string reason = capture_action_name_ +
         (event.use_camera_settings ? "_with_camera_settings" : "") + " action server unavailable";
     log_action_rx("CaptureMedia", "server_unavailable task_id=" + std::to_string(event.task_id));
-    error_(event,
-                                 event.capture_mode == "video" ? "video.error" : "photo.error",
-                                 event.capture_mode == "video" ? "录像失败" : "拍照失败",
-                                 reason);
     if (background) {
       hooks_.multi_waypoint.stopped(event.task_id, event.execution_id);
       hooks_.multi_waypoint.failed(event.task_id, reason, event.execution_id);
     } else {
+      error_(event, event.capture_mode == "video" ? "video.error" : "photo.error",
+             event.capture_mode == "video" ? "录像失败" : "拍照失败", reason);
       result_(event, false, reason);
     }
     return;
@@ -131,15 +129,14 @@ void CaptureTaskExecutor::on_execute_capture_task(const Event& event) {
         }
         if (!goal_handle) {
           log_action_rx("CaptureMedia", "goal_response task_id=" + std::to_string(task_id) + ", accepted=false");
-          error_(event,
-                                       event.capture_mode == "video" ? "video.error" : "photo.error",
-                                       event.capture_mode == "video" ? "录像失败" : "拍照失败",
-                                       "Capture goal rejected");
+          const std::string reason = "Capture goal rejected";
           if (background) {
             hooks_.multi_waypoint.stopped(task_id, event.execution_id);
-            hooks_.multi_waypoint.failed(task_id, "Capture goal rejected", event.execution_id);
+            hooks_.multi_waypoint.failed(task_id, reason, event.execution_id);
           } else {
-            result_(event, false, "Capture goal rejected");
+            error_(event, event.capture_mode == "video" ? "video.error" : "photo.error",
+                   event.capture_mode == "video" ? "录像失败" : "拍照失败", reason);
+            result_(event, false, reason);
           }
           hooks_.record_progress("capture_goal_rejected");
           return;

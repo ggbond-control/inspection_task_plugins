@@ -15,13 +15,14 @@ os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
 import rclpy
 from ament_index_python.packages import get_package_prefix
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
+from inspection_interfaces.action import CaptureMedia
 from inspection_interfaces.msg import PlatformEvent
 from inspection_interfaces.srv import ControlAlarmOutput, GetStatus, StartRoute, ValidateRouteWaypoints
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
 from rcl_interfaces.srv import SetParameters
-from rclpy.action import ActionServer
+from rclpy.action import ActionServer, GoalResponse
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
@@ -86,6 +87,16 @@ class TaskPluginChain(unittest.TestCase):
             self.node.create_service(Trigger, f'/monitor/{source}/stop', accept)
         navigation = ActionServer(self.node, NavigateToPose, '/multi_map_navigate_to_pose', navigate)
         self.addCleanup(navigation.destroy)
+        rejected_captures = []
+
+        def reject_capture(goal):
+            if goal.task_id == 21:
+                rejected_captures.append(goal.task_id)
+            return GoalResponse.REJECT
+
+        capture = ActionServer(self.node, CaptureMedia, '/capture_media',
+                               lambda _: CaptureMedia.Result(), goal_callback=reject_capture)
+        self.addCleanup(capture.destroy)
         self.node.create_subscription(String, '/plugin_test/command',
                                       lambda msg: messages.append(msg.data), 10)
         self.node.create_subscription(PlatformEvent, '/platform/action_events', events.append, 100)
@@ -216,6 +227,30 @@ class TaskPluginChain(unittest.TestCase):
                     self.until(lambda: self.call(status, GetStatus.Request()).route_status.state == 3)
                     self.assertEqual(arrivals, [0., 2.])
                     self.until(lambda: properties and not properties[-1]['diagnostic_sensor']['online'])
+                    events.clear()
+                    arrivals.clear()
+                    stop_message = '报警监控停止请求已执行'
+                    previous_monitor_stops = log_path.read_text().count(stop_message)
+                    route['route']['name'] = 'rejected_background_capture'
+                    route_path = base / 'rejected_background_capture.yaml'
+                    route['route']['waypoints'][0]['tasks'] = [
+                        {'id': 21, 'type': 'capture', 'end_waypoint_id': 2,
+                         'data': {'mode': 'video'}},
+                    ]
+                    response = start_route()
+                    self.assertTrue(response.success, response.message)
+                    self.until(lambda: any(event.identifier == 'video.error' for event in events))
+                    self.until(lambda: self.call(status, GetStatus.Request()).route_status.state == 3)
+                    self.until(lambda: any(event.identifier == 'task.complete' for event in events))
+                    self.until(lambda: log_path.read_text().count(stop_message) > previous_monitor_stops)
+                    self.assertEqual(rejected_captures, [21])
+                    self.assertEqual(arrivals, [0., 2.])
+                    self.assertEqual(sum(event.identifier == 'video.error' for event in events), 1)
+                    self.assertFalse(any(event.identifier == 'video.complete' for event in events))
+                    runtime_logs = list(base.glob('*rejected_background_capture*'))
+                    self.assertTrue(runtime_logs)
+                    self.assertFalse(any('no active goal to cancel' in path.read_text()
+                                         for path in runtime_logs if path.is_file()))
                 except BaseException:
                     print(log_path.read_text(), flush=True)
                     raise

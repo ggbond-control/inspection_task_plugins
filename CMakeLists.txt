@@ -124,7 +124,7 @@ if(BUILD_TESTING)
   set_tests_properties(fetch_inspection_reports_pdf_test PROPERTIES TIMEOUT 60)
   get_filename_component(task_hub_prefix "${inspection_task_hub_DIR}/../../.." ABSOLUTE)
   foreach(task_test IN ITEMS set_mode_task_test set_speed_limit_task_test set_gait_task_test
-      manual_focus_calibration_test device_calibration_test)
+      manual_focus_calibration_test device_calibration_test platform_event_adapter_test)
     ament_add_gtest(${task_test} test/unit/${task_test}.cpp)
     target_include_directories(${task_test} PRIVATE include)
     target_link_libraries(${task_test} inspection_task_plugins inspection_task_hub::task_hub_core)
