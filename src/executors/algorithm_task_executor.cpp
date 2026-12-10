@@ -185,7 +185,17 @@ void AlgorithmTaskExecutor::initialize_transport(const rclcpp::CallbackGroup::Sh
           std::lock_guard<std::mutex> lock(algorithm_visible_stream_url_mutex_);
           algorithm_visible_stream_url_ = url;
         }
-        algorithm_visible_stream_url_cv_.notify_all();
+        if (!url.empty()) {
+          std::vector<std::shared_ptr<Preparation>> ready;
+          {
+            std::lock_guard<std::mutex> lock(preparations_mutex_);
+            for (const auto& [key, pending] : preparations_) {
+              (void)key;
+              if (pending->streaming && pending->active) ready.push_back(pending);
+            }
+          }
+          for (const auto& pending : ready) finish_preparation(pending, url, "");
+        }
         RCLCPP_INFO(node_.get_logger(), "Algorithm visible stream URL %s from %s",
                     url.empty() ? "cleared" : "updated",
                     algorithm_visible_stream_url_topic_.c_str());
@@ -260,195 +270,309 @@ void AlgorithmTaskExecutor::start_algorithm_mqtt_request(const Event& event, boo
     else finish_task(event, false, error.algorithm_error_message, true);
     return;
   }
-  std::string video_stream_url;
-  std::string image_url;
-  if (streaming) {
-    std::unique_lock<std::mutex> lock(algorithm_visible_stream_url_mutex_);
-    if (algorithm_visible_stream_url_.empty() &&
-        algorithm_stream_url_wait_timeout_seconds_ > 0.0) {
-      algorithm_visible_stream_url_cv_.wait_for(
-          lock,
-          std::chrono::duration<double>(algorithm_stream_url_wait_timeout_seconds_),
-          [this]() { return !algorithm_visible_stream_url_.empty(); });
-    }
-    video_stream_url = algorithm_visible_stream_url_;
-    if (video_stream_url.empty()) {
-      Event error = event;
-      error.algorithm_name = algo_it->second;
-      error.algorithm_error_code = "ALGORITHM_VIDEO_STREAM_URL_MISSING";
-      error.algorithm_error_message =
-          "algorithm visible stream URL has not been received from live.config";
-      events_.algorithm_error(error);
-      hooks_.multi_waypoint.failed(event.task_id, error.algorithm_error_message, event.execution_id);
-      return;
-    }
-  } else {
-    std::string prepare_error;
-    if (!prepare_single_image_algorithm_input(event, *task, &image_url, &prepare_error)) {
-      if (algorithm_deadline_expired(event.task_deadline)) return;
-      Event error = event;
-      error.algorithm_name = algo_it->second;
-      error.algorithm_error_code = "ALGORITHM_IMAGE_PREPARE_FAILED";
-      error.algorithm_error_message = prepare_error;
-      events_.algorithm_error(error);
-      finish_task(event, false, prepare_error, true);
-      return;
-    }
-  }
 
-  AlgorithmSession session;
-  session.task_id = event.task_id;
-  session.execution_id = event.execution_id;
-  session.streaming = streaming;
-  session.request_id = mqtt_request_id(event.task_id);
-  session.algo_name = algo_it->second;
-  session.waypoint_id = streaming ? 0 : event.waypoint_id;
-  session.route_execution_id = event.route_execution_id;
-  session.deadline = event.task_deadline;
-  inspection_interfaces::msg::AlgorithmCommand command;
-  command.command = "start";
-  command.request_id = session.request_id;
-  command.task_id = session.task_id;
-  command.algorithm_code = session.algo_name;
-  Json::Value params = request_params(*task);
-  if (!streaming) params["imageUrl"] = image_url;
-  command.request_params_json = compact_json(params);
-  command.video_stream_url = video_stream_url;
-  command.callback_interval_seconds = callback_interval(*task);
-  command.streaming = streaming;
-  command.result_timeout_seconds = event.timeout_seconds;
-  if (!streaming) {
-    const auto remaining = session.deadline - std::chrono::steady_clock::now();
-    if (remaining <= std::chrono::steady_clock::duration::zero()) return;
-    command.result_timeout_seconds =
-        static_cast<uint32_t>(std::chrono::ceil<std::chrono::seconds>(remaining).count());
-  }
-  {
-    std::lock_guard<std::mutex> lock(current_platform_bid_mutex_);
-    command.bid = current_platform_bid_;
-  }
-  {
-    std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
-    algorithm_sessions_[session.request_id] = session;
+  if (algorithm_deadline_expired(event.task_deadline)) return;
+  const auto send_start = [this, event, task, algo_name = algo_it->second, streaming](
+                              const std::string& image_url, const std::string& video_url) {
+    if (algorithm_deadline_expired(event.task_deadline)) return;
+    AlgorithmSession session;
+    session.task_id = event.task_id;
+    session.execution_id = event.execution_id;
+    session.streaming = streaming;
+    session.request_id = mqtt_request_id(event.task_id);
+    session.algo_name = algo_name;
+    session.waypoint_id = streaming ? 0 : event.waypoint_id;
+    session.route_execution_id = event.route_execution_id;
+    session.deadline = event.task_deadline;
+    inspection_interfaces::msg::AlgorithmCommand command;
+    command.command = "start";
+    command.request_id = session.request_id;
+    command.task_id = session.task_id;
+    command.algorithm_code = session.algo_name;
+    Json::Value params = request_params(*task);
+    if (!streaming) params["imageUrl"] = image_url;
+    command.request_params_json = compact_json(params);
+    command.video_stream_url = video_url;
+    command.callback_interval_seconds = callback_interval(*task);
+    command.streaming = streaming;
+    command.result_timeout_seconds = event.timeout_seconds;
+    if (!streaming) {
+      const auto remaining = session.deadline - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) return;
+      command.result_timeout_seconds = static_cast<uint32_t>(
+          std::chrono::ceil<std::chrono::seconds>(remaining).count());
+    }
+    {
+      std::lock_guard<std::mutex> lock(current_platform_bid_mutex_);
+      command.bid = current_platform_bid_;
+    }
+    {
+      std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
+      algorithm_sessions_[session.request_id] = session;
+    }
     algorithm_command_pub_->publish(command);
-  }
-  log_("ALGORITHM", "algorithm MQTT start queued: requestId=" + session.request_id);
-}
-
-bool AlgorithmTaskExecutor::prepare_single_image_algorithm_input(
-    const Event& event, const TaskDef& task, std::string* image_url, std::string* error) {
-  if (!image_url || !error) return false;
-  image_url->clear();
-  error->clear();
-
-  const double capture_timeout = positive_task_parameter(
-      task, "capture_timeout_seconds", algorithm_capture_timeout_seconds_);
-  using Clock = std::chrono::steady_clock;
-  using Seconds = std::chrono::duration<double>;
-  const auto bounded_wait = [&event](Seconds limit) {
-    return std::max(Seconds::zero(),
-                    std::min(limit, Seconds(event.task_deadline - Clock::now())));
+    log_("ALGORITHM", "algorithm MQTT start queued: requestId=" + session.request_id);
   };
-  const auto& client = task_config::uses_camera_settings(task) ?
-      capture_.client(true) : algorithm_capture_action_client_;
-  if (!client->wait_for_action_server(bounded_wait(Seconds(2))) ||
-      algorithm_deadline_expired(event.task_deadline)) {
-    *error = "ALGORITHM_CAPTURE_FAILED: " + capture_action_name_ +
-        (task_config::uses_camera_settings(task) ? "_with_camera_settings" : "") + " action server unavailable";
-    return false;
+
+  if (streaming) {
+    std::string video_url;
+    {
+      std::lock_guard<std::mutex> lock(algorithm_visible_stream_url_mutex_);
+      video_url = algorithm_visible_stream_url_;
+    }
+    if (!video_url.empty() || algorithm_stream_url_wait_timeout_seconds_ <= 0.0) {
+      if (video_url.empty()) {
+        Event error = event;
+        error.algorithm_name = algo_it->second;
+        error.algorithm_error_code = "ALGORITHM_VIDEO_STREAM_URL_MISSING";
+        error.algorithm_error_message = "algorithm visible stream URL has not been received from live.config";
+        events_.algorithm_error(error);
+        hooks_.multi_waypoint.failed(event.task_id, error.algorithm_error_message, event.execution_id);
+      } else {
+        send_start("", video_url);
+      }
+      return;
+    }
+    auto pending = std::make_shared<Preparation>();
+    pending->event = event;
+    pending->algo_name = algo_it->second;
+    pending->streaming = true;
+    pending->continuation = [send_start](const std::string&, const std::string& url) {
+      send_start("", url);
+    };
+    pending->key = std::to_string(event.task_id) + "|" + std::to_string(event.execution_id);
+    {
+      std::lock_guard<std::mutex> lock(preparations_mutex_);
+      preparations_[pending->key] = pending;
+    }
+    const auto wait = std::chrono::duration<double>(algorithm_stream_url_wait_timeout_seconds_);
+    auto timer = node_.create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(wait),
+        [this, pending]() { finish_preparation(pending, "", "stream URL wait timeout"); });
+    bool timer_installed;
+    {
+      std::lock_guard<std::mutex> lock(preparations_mutex_);
+      timer_installed = pending->active;
+      if (timer_installed) pending->timer = timer;
+    }
+    if (!timer_installed) timer->cancel();
+    // A URL update completes this wait from the subscription callback.
+    return;
   }
+
+  const double capture_timeout = positive_task_parameter(*task, "capture_timeout_seconds",
+                                                          algorithm_capture_timeout_seconds_);
+  const auto capture_client = task_config::uses_camera_settings(*task)
+      ? capture_.client(true) : algorithm_capture_action_client_;
+  if (!capture_client || !capture_client->action_server_is_ready()) {
+    const std::string error = "ALGORITHM_CAPTURE_FAILED: capture action server unavailable";
+    Event failure = event;
+    failure.algorithm_name = algo_it->second;
+    failure.algorithm_error_code = "ALGORITHM_IMAGE_PREPARE_FAILED";
+    failure.algorithm_error_message = error;
+    events_.algorithm_error(failure);
+    finish_task(event, false, error, true);
+    return;
+  }
+  auto pending = std::make_shared<Preparation>();
+  pending->event = event;
+  pending->algo_name = algo_it->second;
+  pending->key = std::to_string(event.task_id) + "|" + std::to_string(event.execution_id);
+  pending->capture_client = capture_client;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    preparations_[pending->key] = pending;
+  }
+  const auto capture_limit = std::chrono::duration<double>(capture_timeout);
+  auto remaining = event.task_deadline - std::chrono::steady_clock::now();
+  auto capture_duration = std::min(capture_limit,
+      std::chrono::duration<double>(remaining));
+  if (event.task_deadline == std::chrono::steady_clock::time_point{}) capture_duration = capture_limit;
+  capture_duration = std::max(capture_duration, std::chrono::duration<double>::zero());
+  auto capture_timer = node_.create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(capture_duration),
+      [this, pending]() {
+        GoalHandleCaptureMedia::SharedPtr handle;
+        rclcpp_action::Client<CaptureMedia>::SharedPtr client;
+        {
+          std::lock_guard<std::mutex> lock(preparations_mutex_);
+          handle = pending->goal_handle;
+          client = pending->capture_client;
+        }
+        if (client && handle) client->async_cancel_goal(handle);
+        finish_preparation(pending, "", "ALGORITHM_CAPTURE_FAILED: capture timeout");
+      });
+  bool capture_timer_installed;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    capture_timer_installed = pending->active;
+    if (capture_timer_installed) pending->timer = capture_timer;
+  }
+  if (!capture_timer_installed) capture_timer->cancel();
 
   CaptureMedia::Goal goal;
   goal.task_id = event.task_id;
   goal.mode = "photo";
-  goal.camera_type = task_parameter(task, "camera_type", "visible");
-  goal.photo_count = positive_uint_task_parameter(task, "photo_count", 1U);
-  goal.photo_interval_seconds = static_cast<float>(
-      positive_task_parameter(task, "photo_interval_seconds", 0.0));
-  goal.zoom_level = static_cast<float>(positive_task_parameter(task, "zoom_level", 0.0));
-
-  RCLCPP_INFO(node_.get_logger(),
-              "Single-point algorithm task %u capturing input image: camera=%s count=%u",
-              event.task_id, goal.camera_type.c_str(), goal.photo_count);
-  const auto goal_deadline = Clock::now() + bounded_wait(Seconds(capture_timeout));
+  goal.camera_type = task_parameter(*task, "camera_type", "visible");
+  goal.photo_count = positive_uint_task_parameter(*task, "photo_count", 1U);
+  goal.photo_interval_seconds = static_cast<float>(positive_task_parameter(*task, "photo_interval_seconds", 0.0));
+  goal.zoom_level = static_cast<float>(positive_task_parameter(*task, "zoom_level", 0.0));
   rclcpp_action::Client<CaptureMedia>::SendGoalOptions options;
-  options.goal_response_callback =
-    [weak_client = std::weak_ptr(client), goal_deadline](GoalHandleCaptureMedia::SharedPtr handle) {
-      if (handle && Clock::now() >= goal_deadline) {
-        if (const auto capture_client = weak_client.lock()) capture_client->async_cancel_goal(handle);
+  options.goal_response_callback = [this, pending](const GoalHandleCaptureMedia::SharedPtr& handle) {
+    bool active;
+    { std::lock_guard<std::mutex> lock(preparations_mutex_);
+      const auto it = preparations_.find(pending->key);
+      active = it != preparations_.end() && it->second == pending && pending->active;
+      if (active && handle) pending->goal_handle = handle;
+    }
+    if (!active) { if (handle) pending->capture_client->async_cancel_goal(handle); return; }
+    if (!handle) { finish_preparation(pending, "", "ALGORITHM_CAPTURE_FAILED: capture goal rejected"); return; }
+  };
+  options.result_callback = [this, pending, task, send_start](const GoalHandleCaptureMedia::WrappedResult& result) {
+    {
+      std::lock_guard<std::mutex> lock(preparations_mutex_);
+      const auto it = preparations_.find(pending->key);
+      if (it == preparations_.end() || it->second != pending || !pending->active) return;
+    }
+    if (result.code != rclcpp_action::ResultCode::SUCCEEDED || !result.result || !result.result->success ||
+        result.result->media_uris.empty() || result.result->media_uris.front().empty()) {
+      finish_preparation(pending, "", "ALGORITHM_CAPTURE_FAILED: " +
+          std::string(result.result ? result.result->error_message : "capture returned no image"));
+      return;
+    }
+    const auto uri = result.result->media_uris.front();
+    if (algorithm_input_image_report_enabled_)
+      events_.report_algorithm_input(pending->event.waypoint_id, pending->event.task_id, pending->algo_name, uri);
+    if (!algorithm_media_upload_client_ || !algorithm_media_upload_client_->service_is_ready()) {
+      finish_preparation(pending, "", "ALGORITHM_IMAGE_UPLOAD_FAILED: media upload service unavailable");
+      return;
+    }
+    auto request = std::make_shared<inspection_interfaces::srv::UploadMedia::Request>();
+    request->local_uri = uri;
+    request->task_id = std::to_string(pending->event.task_id);
+    request->waypoint_id = pending->event.waypoint_id;
+    const double timeout = positive_task_parameter(*task, "upload_timeout_seconds", algorithm_media_upload_timeout_seconds_);
+    auto upload_duration = std::chrono::duration<double>(timeout);
+    if (pending->event.task_deadline != std::chrono::steady_clock::time_point{})
+      upload_duration = std::min(upload_duration, std::chrono::duration<double>(pending->event.task_deadline - std::chrono::steady_clock::now()));
+    if (upload_duration <= std::chrono::duration<double>::zero()) {
+      finish_preparation(pending, "", "ALGORITHM_IMAGE_UPLOAD_FAILED: task deadline expired"); return;
+    }
+    auto upload_timer = node_.create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(upload_duration), [this, pending]() {
+      int64_t request_id;
+      { std::lock_guard<std::mutex> lock(preparations_mutex_); request_id = pending->upload_request_id; }
+      if (request_id >= 0 && algorithm_media_upload_client_)
+        algorithm_media_upload_client_->remove_pending_request(request_id);
+      finish_preparation(pending, "", "ALGORITHM_IMAGE_UPLOAD_FAILED: upload timeout");
+    });
+    rclcpp::TimerBase::SharedPtr previous_timer;
+    bool upload_timer_installed;
+    {
+      std::lock_guard<std::mutex> lock(preparations_mutex_);
+      const auto it = preparations_.find(pending->key);
+      upload_timer_installed = it != preparations_.end() && it->second == pending && pending->active;
+      if (upload_timer_installed) {
+        previous_timer = pending->timer;
+        pending->timer = upload_timer;
       }
-    };
-  auto goal_future = client->async_send_goal(goal, options);
-  if (goal_future.wait_until(goal_deadline) != std::future_status::ready) {
-    *error = "ALGORITHM_CAPTURE_FAILED: capture goal timeout";
-    return false;
-  }
-  auto goal_handle = goal_future.get();
-  if (!goal_handle) {
-    *error = "ALGORITHM_CAPTURE_FAILED: capture goal rejected";
-    return false;
-  }
-  auto result_future = client->async_get_result(goal_handle);
-  if (result_future.wait_for(bounded_wait(Seconds(capture_timeout))) !=
-      std::future_status::ready) {
-    client->async_cancel_goal(goal_handle);
-    *error = "ALGORITHM_CAPTURE_FAILED: capture result timeout";
-    return false;
-  }
-  const auto wrapped = result_future.get();
-  if (wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result ||
-      !wrapped.result->success) {
-    *error = "ALGORITHM_CAPTURE_FAILED: " +
-        std::string(wrapped.result ? wrapped.result->error_message : "action failed");
-    return false;
-  }
-  if (wrapped.result->media_uris.empty() || wrapped.result->media_uris.front().empty()) {
-    *error = "ALGORITHM_IMAGE_EMPTY: capture returned no media URI";
-    return false;
-  }
+    }
+    if (!upload_timer_installed) { upload_timer->cancel(); return; }
+    if (previous_timer) previous_timer->cancel();
+    auto future = algorithm_media_upload_client_->async_send_request(request,
+        [this, pending, send_start](rclcpp::Client<inspection_interfaces::srv::UploadMedia>::SharedFuture response) {
+          {
+            std::lock_guard<std::mutex> lock(preparations_mutex_);
+            const auto it = preparations_.find(pending->key);
+            if (it == preparations_.end() || it->second != pending || !pending->active) return;
+          }
+          const auto uploaded = response.get();
+          if (!uploaded || !uploaded->success || uploaded->public_url.empty()) {
+            finish_preparation(pending, "", "ALGORITHM_IMAGE_UPLOAD_FAILED: " +
+                std::string(uploaded ? uploaded->message : "empty response")); return;
+          }
+          if (uploaded->public_url.rfind("http://", 0) != 0 && uploaded->public_url.rfind("https://", 0) != 0) {
+            finish_preparation(pending, "", "ALGORITHM_IMAGE_URL_INVALID: upload returned non-HTTP URL"); return;
+          }
+          finish_preparation(pending, uploaded->public_url, "");
+          send_start(uploaded->public_url, "");
+        });
+    bool still_active;
+    {
+      std::lock_guard<std::mutex> lock(preparations_mutex_);
+      const auto it = preparations_.find(pending->key);
+      still_active = it != preparations_.end() && it->second == pending && pending->active;
+      if (still_active) pending->upload_request_id = future.request_id;
+    }
+    if (!still_active) algorithm_media_upload_client_->remove_pending_request(future.request_id);
+  };
+  capture_client->async_send_goal(goal, options);
+}
 
-  if (algorithm_input_image_report_enabled_) {
-    events_.report_algorithm_input(event.waypoint_id, event.task_id,
-        task_parameter(task, "algo_name", ""), wrapped.result->media_uris.front());
+void AlgorithmTaskExecutor::finish_preparation(
+    const std::shared_ptr<Preparation>& preparation, const std::string& image_url, const std::string& error) {
+  rclcpp::TimerBase::SharedPtr timer;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    const auto it = preparations_.find(preparation->key);
+    if (it == preparations_.end() || it->second != preparation || !preparation->active) return;
+    preparation->active = false;
+    timer = preparation->timer;
+    preparations_.erase(it);
   }
+  if (timer) timer->cancel();
+  if (preparation->streaming) {
+    if (error.empty()) { if (preparation->continuation) preparation->continuation("", image_url); return; }
+    Event failure = preparation->event;
+    failure.algorithm_name = preparation->algo_name;
+    failure.algorithm_error_code = "ALGORITHM_VIDEO_STREAM_URL_MISSING";
+    failure.algorithm_error_message = error;
+    events_.algorithm_error(failure);
+    hooks_.multi_waypoint.failed(failure.task_id, failure.algorithm_error_message, failure.execution_id);
+    return;
+  }
+  if (error.empty()) return;
+  if (algorithm_deadline_expired(preparation->event.task_deadline)) return;
+  Event failure = preparation->event;
+  failure.algorithm_name = preparation->algo_name;
+  failure.algorithm_error_code = "ALGORITHM_IMAGE_PREPARE_FAILED";
+  failure.algorithm_error_message = error;
+  events_.algorithm_error(failure);
+  finish_task(preparation->event, false, error, true);
+}
 
-  const double upload_timeout = positive_task_parameter(
-      task, "upload_timeout_seconds", algorithm_media_upload_timeout_seconds_);
-  if (!algorithm_media_upload_client_ ||
-      !algorithm_media_upload_client_->wait_for_service(bounded_wait(Seconds(2))) ||
-      algorithm_deadline_expired(event.task_deadline)) {
-    *error = "ALGORITHM_IMAGE_UPLOAD_FAILED: media upload service unavailable";
-    return false;
+void AlgorithmTaskExecutor::cancel_preparation(const std::shared_ptr<Preparation>& preparation) {
+  rclcpp::TimerBase::SharedPtr timer;
+  GoalHandleCaptureMedia::SharedPtr goal_handle;
+  rclcpp_action::Client<CaptureMedia>::SharedPtr capture_client;
+  int64_t upload_request_id = -1;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    const auto it = preparations_.find(preparation->key);
+    if (it == preparations_.end() || it->second != preparation) return;
+    preparation->active = false;
+    timer = preparation->timer;
+    goal_handle = preparation->goal_handle;
+    capture_client = preparation->capture_client;
+    upload_request_id = preparation->upload_request_id;
+    preparations_.erase(it);
   }
-  auto upload_request = std::make_shared<inspection_interfaces::srv::UploadMedia::Request>();
-  upload_request->local_uri = wrapped.result->media_uris.front();
-  upload_request->task_id = std::to_string(event.task_id);
-  upload_request->waypoint_id = event.waypoint_id;
-  auto upload_future = algorithm_media_upload_client_->async_send_request(upload_request);
-  if (upload_future.wait_for(bounded_wait(Seconds(upload_timeout))) !=
-      std::future_status::ready) {
-    algorithm_media_upload_client_->remove_pending_request(upload_future.request_id);
-    *error = "ALGORITHM_IMAGE_UPLOAD_FAILED: upload timeout";
-    return false;
-  }
-  const auto upload_response = upload_future.get();
-  if (!upload_response || !upload_response->success || upload_response->public_url.empty()) {
-    *error = "ALGORITHM_IMAGE_UPLOAD_FAILED: " +
-        std::string(upload_response ? upload_response->message : "empty response");
-    return false;
-  }
-  if (upload_response->public_url.rfind("http://", 0) != 0 &&
-      upload_response->public_url.rfind("https://", 0) != 0) {
-    *error = "ALGORITHM_IMAGE_URL_INVALID: upload returned non-HTTP URL";
-    return false;
-  }
-  *image_url = upload_response->public_url;
-  RCLCPP_INFO(node_.get_logger(), "Single-point algorithm task %u image ready: %s",
-              event.task_id, image_url->c_str());
-  return true;
+  if (timer) timer->cancel();
+  if (goal_handle && capture_client) capture_client->async_cancel_goal(goal_handle);
+  if (upload_request_id >= 0 && algorithm_media_upload_client_)
+    algorithm_media_upload_client_->remove_pending_request(upload_request_id);
 }
 
 std::string AlgorithmTaskExecutor::stop_algorithm_mqtt_request(const Event& event, const std::string& reason) {
+  std::vector<std::shared_ptr<Preparation>> pending;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    for (const auto& [key, preparation] : preparations_) {
+      (void)key;
+      if (preparation->event.task_id == event.task_id &&
+          (event.execution_id == 0 || preparation->event.execution_id == event.execution_id))
+        pending.push_back(preparation);
+    }
+  }
+  for (const auto& preparation : pending) cancel_preparation(preparation);
   AlgorithmSession session;
   bool found = false;
   {
@@ -711,6 +835,15 @@ void AlgorithmTaskExecutor::acknowledge_algorithm_result(
 }
 
 void AlgorithmTaskExecutor::stop_all_algorithm_requests(const std::string& reason) {
+  std::vector<std::shared_ptr<Preparation>> pending;
+  {
+    std::lock_guard<std::mutex> lock(preparations_mutex_);
+    for (const auto& [key, preparation] : preparations_) {
+      (void)key;
+      pending.push_back(preparation);
+    }
+  }
+  for (const auto& preparation : pending) cancel_preparation(preparation);
   std::vector<AlgorithmSession> sessions;
   {
     std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
@@ -725,6 +858,11 @@ void AlgorithmTaskExecutor::stop_all_algorithm_requests(const std::string& reaso
     event.algorithm_request_id = session.request_id;
     stop_algorithm_mqtt_request(event, reason);
   }
+}
+
+void AlgorithmTaskExecutor::shutdown() {
+  stop_all_algorithm_requests("shutdown");
+  algorithm_result_media_manager_.shutdown();
 }
 
 }  // namespace inspection_task_hub

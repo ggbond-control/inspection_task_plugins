@@ -3,7 +3,6 @@
 #include "executors/task_executor.hpp"
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <condition_variable>
 #include <unordered_map>
 #include <std_msgs/msg/string.hpp>
 #include <inspection_interfaces/msg/algorithm_command.hpp>
@@ -31,7 +30,7 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
   void initialize_capture(const std::string& capture_action_name, const rclcpp::CallbackGroup::SharedPtr& group);
   std::string current_platform_bid() const;
   void stop_all_algorithm_requests(const std::string& reason);
-  void shutdown() { algorithm_result_media_manager_.shutdown(); }
+  void shutdown();
 
  private:
   using CaptureMedia = inspection_interfaces::action::CaptureMedia;
@@ -47,7 +46,6 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
   std::string algorithm_visible_stream_url_;
   std::string algorithm_visible_stream_url_topic_;
   std::mutex algorithm_visible_stream_url_mutex_;
-  std::condition_variable algorithm_visible_stream_url_cv_;
   double algorithm_stream_url_wait_timeout_seconds_{10.0};
   bool algorithm_dynamic_stream_url_enabled_{true};
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr algorithm_visible_stream_url_sub_;
@@ -84,10 +82,26 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
   rclcpp_action::Client<inspection_interfaces::action::CaptureMedia>::SharedPtr
       algorithm_capture_action_client_;
 
+  struct Preparation {
+    Event event;
+    std::string algo_name;
+    std::string key;
+    bool streaming = false;
+    bool active = true;
+    GoalHandleCaptureMedia::SharedPtr goal_handle;
+    rclcpp_action::Client<CaptureMedia>::SharedPtr capture_client;
+    rclcpp::TimerBase::SharedPtr timer;
+    int64_t upload_request_id = -1;
+    std::function<void(const std::string&, const std::string&)> continuation;
+  };
+  std::mutex preparations_mutex_;
+  std::unordered_map<std::string, std::shared_ptr<Preparation>> preparations_;
+
   // Algorithm-center transport integration. MQTT is owned by inspection_platform_bridge.
   void start_algorithm_mqtt_request(const Event& event, bool streaming);
-  bool prepare_single_image_algorithm_input(const Event& event, const TaskDef& task,
-                                            std::string* image_url, std::string* error);
+  void finish_preparation(const std::shared_ptr<Preparation>& preparation,
+                          const std::string& image_url, const std::string& error);
+  void cancel_preparation(const std::shared_ptr<Preparation>& preparation);
   std::string stop_algorithm_mqtt_request(const Event& event, const std::string& reason);
   void on_algorithm_session_event(
       const inspection_interfaces::msg::AlgorithmSessionEvent::SharedPtr msg);
