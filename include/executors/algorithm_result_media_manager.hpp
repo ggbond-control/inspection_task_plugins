@@ -80,6 +80,7 @@ class AlgorithmResultMediaManager {
   DownloadOperation download_operation_;
   std::deque<WorkItem> queue_;
   std::unordered_map<std::string, State> states_;
+  std::deque<std::string> completed_keys_;
   bool stopping_{false};
   std::thread worker_;
 };

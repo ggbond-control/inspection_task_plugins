@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <functional>
 #include <thread>
 
@@ -74,7 +76,11 @@ class TestContext : public TaskPluginContext {
     hooks.detection_request = [] { return 1; };
     return hooks;
   }
-  MediaEventHooks media_event_hooks() override { return {}; }
+  MediaEventHooks media_event_hooks() override {
+    MediaEventHooks hooks;
+    hooks.alarm_triggered = [](const auto&, auto, const auto&) {};
+    return hooks;
+  }
   RouteCommandHooks route_command_hooks() override { return {}; }
   NavigationStatus navigation_status_callback() override { return {}; }
   InspectionReportHooks inspection_report_hooks() override { return {}; }
@@ -92,7 +98,9 @@ class AsyncTaskServiceTest : public testing::TestWithParam<const char*> {
   static void TearDownTestSuite() { rclcpp::shutdown(); }
 
   void SetUp() override {
-    const bool gimbal = std::string(GetParam()) == "set_gimbal_fill_light";
+    const std::string task_type = GetParam();
+    const bool gimbal = task_type == "set_gimbal_fill_light";
+    const bool service_topic = task_type == "service_topic";
     client_->declare_parameter("stand_service_name", "/stand");
     client_->declare_parameter("lie_service_name", "/lie");
     client_->declare_parameter("trigger_service_timeout_seconds", 1.0);
@@ -100,13 +108,18 @@ class AsyncTaskServiceTest : public testing::TestWithParam<const char*> {
     client_->declare_parameter("gimbal_odometry_topic", "/gimbal/odometry");
     client_->declare_parameter("gimbal_odometry_timeout_seconds", 1.0);
     client_->declare_parameter("gimbal_map_relations_file", "");
-    plugin_ = loader_.createSharedInstance(gimbal ? "inspection_task_plugins/GimbalTask"
-                                                  : "inspection_task_plugins/TriggerTask");
+    std::string plugin_id = "inspection_task_plugins/TriggerTask";
+    if (gimbal) plugin_id = "inspection_task_plugins/GimbalTask";
+    if (service_topic) plugin_id = "inspection_task_plugins/ServiceTopic";
+    plugin_ = loader_.createSharedInstance(plugin_id);
     plugin_->initialize(context_);
     ASSERT_NE(context_.executor, nullptr);
     ros_.add_node(client_);
     ros_.add_node(server_);
-    command_.task_type = GetParam();
+    command_.task_type = task_type;
+    if (service_topic) {
+      command_.task_parameters = {{"endpoint", "/service_topic"}, {"transport", "service"}};
+    }
     command_.event_type = gimbal ? "execute_gimbal_setting" : kExecuteRegisteredTask;
     command_.task_id = 101;
     command_.waypoint_id = 1;
@@ -192,7 +205,21 @@ TEST_P(AsyncTaskServiceTest, PollSendsWhenServiceAppearsAndReportsSuccess) {
   ASSERT_EQ(context_.results.size(), 1U);
   EXPECT_TRUE(context_.results.front().success);
   EXPECT_EQ(context_.results.front().attempt, command_.execution_id);
-  EXPECT_EQ(context_.events.back(), command_.task_type + ".complete");
+  if (command_.task_type != "service_topic") {
+    ASSERT_FALSE(context_.events.empty());
+    EXPECT_EQ(context_.events.back(), command_.task_type + ".complete");
+  }
+
+  context_.results.clear();
+  ++command_.execution_id;
+  Execute();
+  ASSERT_TRUE(SpinUntil([this] { return requests_.size() == 2; }));
+  EXPECT_TRUE(std::equal(std::begin(requests_[0].writer_guid), std::end(requests_[0].writer_guid),
+                         std::begin(requests_[1].writer_guid)));
+  Reply(1);
+  ASSERT_TRUE(SpinUntil([this] { return context_.results.size() == 1; }));
+  EXPECT_TRUE(context_.results.front().success);
+  EXPECT_EQ(context_.results.front().attempt, command_.execution_id);
 }
 
 TEST_P(AsyncTaskServiceTest, NoResponseTimesOutOnce) {
@@ -203,7 +230,10 @@ TEST_P(AsyncTaskServiceTest, NoResponseTimesOutOnce) {
   ASSERT_EQ(context_.results.size(), 1U);
   EXPECT_FALSE(context_.results.front().success);
   EXPECT_NE(context_.results.front().reason.find("timed out"), std::string::npos);
-  EXPECT_EQ(context_.events.back(), command_.task_type + ".error");
+  if (command_.task_type != "service_topic") {
+    ASSERT_FALSE(context_.events.empty());
+    EXPECT_EQ(context_.events.back(), command_.task_type + ".error");
+  }
   Reply(0);
   EXPECT_FALSE(SpinUntil([this] { return context_.results.size() > 1; }, 100ms));
 }
@@ -229,7 +259,7 @@ TEST_P(AsyncTaskServiceTest, CancelDropsLateReplyBeforeNextAttempt) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Services, AsyncTaskServiceTest,
-    testing::Values("stand", "lie", "set_gimbal_fill_light"),
+    testing::Values("stand", "lie", "set_gimbal_fill_light", "service_topic"),
     [](const auto& info) { return std::string(info.param); });
 
 class CaptureActionCallbackTest : public testing::Test {
@@ -237,6 +267,24 @@ class CaptureActionCallbackTest : public testing::Test {
   void SetUp() override { rclcpp::init(0, nullptr); }
   void TearDown() override { rclcpp::shutdown(); }
 };
+
+TEST_F(CaptureActionCallbackTest, RouteCleanupClearsAlarmSnapshotThrottle) {
+  const auto node = std::make_shared<rclcpp::Node>("capture_alarm_snapshot_cleanup");
+  TestContext context(*node);
+  CaptureTaskExecutor capture(context);
+  capture.initialize("/unavailable_alarm_snapshot_action", context.reentrant_callback_group());
+
+  AlarmEvent alarm{};
+  alarm.monitor_request_id = 1;
+  constexpr uint32_t task_id = 17;
+  ASSERT_TRUE(capture.mark_alarm_snapshot_requested(alarm, task_id));
+  capture.request_alarm_snapshot(alarm, task_id);
+  ASSERT_FALSE(capture.alarm_snapshots_pending(task_id));
+  EXPECT_FALSE(capture.mark_alarm_snapshot_requested(alarm, task_id));
+
+  capture.clear_alarm_snapshot_requests();
+  EXPECT_TRUE(capture.mark_alarm_snapshot_requested(alarm, task_id));
+}
 
 TEST_F(CaptureActionCallbackTest, DetectionImageReturnsFromDefaultCallbackGroup) {
   using Capture = inspection_interfaces::action::CaptureMedia;

@@ -517,6 +517,7 @@ void CaptureTaskExecutor::release_alarm_snapshot_request(const AlarmEvent& event
 void CaptureTaskExecutor::clear_alarm_snapshot_requests() {
   std::lock_guard<std::mutex> lock(alarm_snapshot_mutex_);
   alarm_snapshot_active_keys_.clear();
+  alarm_snapshot_last_request_.clear();
 }
 
 }  // namespace inspection_task_hub

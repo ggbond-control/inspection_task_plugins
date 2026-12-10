@@ -1,4 +1,5 @@
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -18,6 +19,7 @@ class ServiceTopicPlugin : public hub::ITaskPlugin, public hub::ITaskExecutor {
  public:
   void initialize(hub::TaskPluginContext& context) override {
     node_ = &context.node();
+    callback_group_ = context.reentrant_callback_group();
     result_ = context.task_result_callback();
     hub::TaskConfigOptions options;
     options.consumes_data = true;
@@ -48,17 +50,21 @@ class ServiceTopicPlugin : public hub::ITaskPlugin, public hub::ITaskExecutor {
       Pending next;
       next.command = event;
       next.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(event.timeout_seconds);
+      std::lock_guard<std::mutex> lock(mutex_);
       if (event.task_parameters.at("transport") == "topic") {
-        std::lock_guard<std::mutex> lock(mutex_);
         auto& publisher = publishers_[endpoint];
         if (!publisher) {
           publisher = node_->create_publisher<std_msgs::msg::String>(endpoint, rclcpp::QoS(1));
         }
         next.publisher = publisher;
       } else {
-        next.client = node_->create_client<std_srvs::srv::Trigger>(endpoint);
+        auto& client = clients_[endpoint];
+        if (!client) {
+          client = node_->create_client<std_srvs::srv::Trigger>(
+              endpoint, rclcpp::ServicesQoS(), callback_group_);
+        }
+        next.client = client;
       }
-      std::lock_guard<std::mutex> lock(mutex_);
       clear_pending();
       pending_.emplace(std::move(next));
     } catch (const std::exception& error) {
@@ -125,8 +131,10 @@ class ServiceTopicPlugin : public hub::ITaskPlugin, public hub::ITaskExecutor {
   };
 
   rclcpp::Node* node_ = nullptr;
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
   hub::TaskPluginContext::TaskResult result_;
   std::map<std::string, rclcpp::Publisher<std_msgs::msg::String>::SharedPtr> publishers_;
+  std::map<std::string, TriggerClient::SharedPtr> clients_;
   std::mutex mutex_;
   std::optional<Pending> pending_;
 };

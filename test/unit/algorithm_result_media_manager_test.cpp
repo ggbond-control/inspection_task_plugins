@@ -121,6 +121,48 @@ TEST(AlgorithmResultMediaManagerTest, SavesIntoIdentifiedDirectoryAndDeduplicate
   std::filesystem::remove_all(root);
 }
 
+TEST(AlgorithmResultMediaManagerTest, EvictsOldestCompletedKeysAfterLimit) {
+  using Status = AlgorithmResultMediaManager::SubmitStatus;
+  constexpr uint32_t completed_limit = 1024;
+  constexpr uint32_t submitted_count = completed_limit + 6;
+  std::mutex mutex;
+  std::condition_variable condition;
+  uint32_t completed_count = 0;
+  AlgorithmResultMediaManager manager([](const auto&, const auto&, const auto&) {
+    return AlgorithmResultMediaManager::Result{};
+  });
+  AlgorithmResultMediaManager::Config config;
+  config.output_directory = std::filesystem::temp_directory_path().string();
+  manager.configure(config);
+
+  AlgorithmResultMediaManager::Request request;
+  request.request_id = "deduplication-limit";
+  for (request.sequence = 0; request.sequence < submitted_count; ++request.sequence) {
+    ASSERT_EQ(manager.submit(request, [&](auto) {
+                {
+                  std::lock_guard<std::mutex> lock(mutex);
+                  ++completed_count;
+                }
+                condition.notify_one();
+              }),
+              Status::QUEUED);
+  }
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(condition.wait_for(lock, std::chrono::seconds(5),
+                                   [&]() { return completed_count == submitted_count; }));
+  }
+
+  for (request.sequence = submitted_count - completed_limit;
+       request.sequence < submitted_count; ++request.sequence) {
+    ASSERT_EQ(manager.submit(request, {}), Status::COMPLETED) << request.sequence;
+  }
+  for (request.sequence = 0; request.sequence < submitted_count - completed_limit;
+       ++request.sequence) {
+    EXPECT_EQ(manager.submit(request, {}), Status::QUEUED) << request.sequence;
+  }
+}
+
 TEST(AlgorithmResultMediaManagerTest, ReportsDisabledWithoutCreatingFiles) {
   AlgorithmResultMediaManager manager;
   AlgorithmResultMediaManager::Config config;

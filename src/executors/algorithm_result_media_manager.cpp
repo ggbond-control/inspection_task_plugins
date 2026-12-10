@@ -15,6 +15,8 @@
 namespace inspection_task_hub {
 namespace {
 
+constexpr size_t kMaxCompletedKeys = 1024;
+
 struct DownloadContext {
   std::ofstream stream;
   size_t bytes_written{0};
@@ -252,6 +254,11 @@ void AlgorithmResultMediaManager::worker_loop() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       states_[item.key] = State::COMPLETED;
+      completed_keys_.push_back(std::move(item.key));
+      if (completed_keys_.size() > kMaxCompletedKeys) {
+        states_.erase(completed_keys_.front());
+        completed_keys_.pop_front();
+      }
       deliver = !stopping_;
     }
     if (deliver && item.callback) item.callback(std::move(result));
