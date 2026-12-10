@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -717,21 +718,25 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
 
 void AlgorithmTaskExecutor::on_algorithm_mqtt_result(
     const inspection_interfaces::msg::AlgorithmResult::SharedPtr msg) {
+  std::optional<bool> early_ack_success;
   AlgorithmSession session;
   {
     std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
     const auto it = algorithm_sessions_.find(msg->request_id);
     if (it == algorithm_sessions_.end() || it->second.task_id != msg->task_id ||
         it->second.algo_name != msg->algorithm_code) {
-      acknowledge_algorithm_result(msg->request_id, msg->sequence, false, "request_not_active");
-      return;
+      early_ack_success = false;
+    } else if (!it->second.streaming && (it->second.stop_requested ||
+                                        algorithm_deadline_expired(it->second.deadline))) {
+      early_ack_success = true;
+    } else {
+      session = it->second;
     }
-    if (!it->second.streaming && (it->second.stop_requested ||
-                                  algorithm_deadline_expired(it->second.deadline))) {
-      acknowledge_algorithm_result(msg->request_id, msg->sequence, true);
-      return;
-    }
-    session = it->second;
+  }
+  if (early_ack_success.has_value()) {
+    acknowledge_algorithm_result(msg->request_id, msg->sequence, *early_ack_success,
+                                 *early_ack_success ? "" : "request_not_active");
+    return;
   }
 
   Json::Value result;
@@ -740,22 +745,25 @@ void AlgorithmTaskExecutor::on_algorithm_mqtt_result(
     acknowledge_algorithm_result(msg->request_id, msg->sequence, false, parse_error);
     return;
   }
+  const int exception = result["existException"].isInt()
+      ? result["existException"].asInt() : -1;
   bool announce = false;
   {
     std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
     const auto it = algorithm_sessions_.find(msg->request_id);
     if (it == algorithm_sessions_.end()) {
-      acknowledge_algorithm_result(msg->request_id, msg->sequence, false, "request_not_active");
-      return;
+      early_ack_success = false;
+    } else if (!it->second.streaming && (it->second.stop_requested ||
+                                        algorithm_deadline_expired(it->second.deadline))) {
+      early_ack_success = true;
+    } else {
+      announce = it->second.voice_alarm.accept(msg->sequence, it->second.streaming, exception);
     }
-    if (!it->second.streaming && (it->second.stop_requested ||
-                                  algorithm_deadline_expired(it->second.deadline))) {
-      acknowledge_algorithm_result(msg->request_id, msg->sequence, true);
-      return;
-    }
-    const int exception = result["existException"].isInt()
-        ? result["existException"].asInt() : -1;
-    announce = it->second.voice_alarm.accept(msg->sequence, it->second.streaming, exception);
+  }
+  if (early_ack_success.has_value()) {
+    acknowledge_algorithm_result(msg->request_id, msg->sequence, *early_ack_success,
+                                 *early_ack_success ? "" : "request_not_active");
+    return;
   }
   // Voice is independent of image retrieval, report generation and result ACK.
   if (announce) {

@@ -65,7 +65,8 @@ void CaptureTaskExecutor::initialize(
     const std::string& capture_action_name, const rclcpp::CallbackGroup::SharedPtr& group) {
   capture_action_name_ = capture_action_name;
   capture_action_client_ =
-      rclcpp_action::create_client<inspection_interfaces::action::CaptureMedia>(&node_, capture_action_name_);
+      rclcpp_action::create_client<inspection_interfaces::action::CaptureMedia>(
+          &node_, capture_action_name_, group);
   camera_settings_capture_client_ =
       rclcpp_action::create_client<inspection_interfaces::action::CaptureMedia>(
           &node_, capture_action_name_ + "_with_camera_settings", group);

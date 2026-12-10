@@ -51,6 +51,7 @@ class ThermalCameraMonitor {
   double service_timeout_;
   std::atomic<bool> started_{false};
 
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr start_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr stop_client_;
   rclcpp::Client<rcl_interfaces::srv::SetParameters>::SharedPtr set_parameters_client_;

@@ -12,15 +12,19 @@ GasMonitor::GasMonitor(rclcpp::Node* node, const std::string& prefix, double ser
     return;
   }
 
-  start_client_ = node_->create_client<std_srvs::srv::Trigger>(prefix_ + "/start");
-  stop_client_ = node_->create_client<std_srvs::srv::Trigger>(prefix_ + "/stop");
+  callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+  start_client_ = node_->create_client<std_srvs::srv::Trigger>(
+      prefix_ + "/start", rclcpp::ServicesQoS(), callback_group_);
+  stop_client_ = node_->create_client<std_srvs::srv::Trigger>(
+      prefix_ + "/stop", rclcpp::ServicesQoS(), callback_group_);
 
+  rclcpp::SubscriptionOptions options;
+  options.callback_group = callback_group_;
   status_sub_ = node_->create_subscription<diagnostic_msgs::msg::DiagnosticStatus>(
       prefix_ + "/status", 10,
       [this](const diagnostic_msgs::msg::DiagnosticStatus::SharedPtr msg) {
         this->on_status_message(msg);
-      });
-
+      }, options);
 }
 
 bool GasMonitor::start() {

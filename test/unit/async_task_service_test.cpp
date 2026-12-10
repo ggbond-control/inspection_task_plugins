@@ -12,6 +12,8 @@
 #include "core/coordinator/task_coordinator.hpp"
 #include "core/model/runtime_log_manager.hpp"
 #include "executors/business_task_config.hpp"
+#include "executors/capture_task_executor.hpp"
+#include "monitoring/alarm_event.hpp"
 #include "plugins/task_plugin.hpp"
 
 namespace inspection_task_plugins {
@@ -66,7 +68,12 @@ class TestContext : public TaskPluginContext {
   void register_alarm_light(AlarmLightOutput) override {}
   void register_event_log(const std::string&) override {}
   SensorAlarmHooks sensor_alarm_hooks() override { return {}; }
-  MediaTaskHooks media_task_hooks() override { return {}; }
+  MediaTaskHooks media_task_hooks() override {
+    MediaTaskHooks hooks;
+    hooks.route_cancel_requested = [] { return false; };
+    hooks.detection_request = [] { return 1; };
+    return hooks;
+  }
   MediaEventHooks media_event_hooks() override { return {}; }
   RouteCommandHooks route_command_hooks() override { return {}; }
   NavigationStatus navigation_status_callback() override { return {}; }
@@ -224,6 +231,52 @@ TEST_P(AsyncTaskServiceTest, CancelDropsLateReplyBeforeNextAttempt) {
 INSTANTIATE_TEST_SUITE_P(Services, AsyncTaskServiceTest,
     testing::Values("stand", "lie", "set_gimbal_fill_light"),
     [](const auto& info) { return std::string(info.param); });
+
+class CaptureActionCallbackTest : public testing::Test {
+ protected:
+  void SetUp() override { rclcpp::init(0, nullptr); }
+  void TearDown() override { rclcpp::shutdown(); }
+};
+
+TEST_F(CaptureActionCallbackTest, DetectionImageReturnsFromDefaultCallbackGroup) {
+  using Capture = inspection_interfaces::action::CaptureMedia;
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Capture>;
+  const auto node = std::make_shared<rclcpp::Node>("capture_callback_client");
+  const auto server_node = std::make_shared<rclcpp::Node>("capture_callback_server");
+  const auto server = rclcpp_action::create_server<Capture>(
+      server_node, "/capture_callback_test",
+      [](const rclcpp_action::GoalUUID&, Capture::Goal::ConstSharedPtr) {
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [](const std::shared_ptr<GoalHandle>&) { return rclcpp_action::CancelResponse::ACCEPT; },
+      [](const std::shared_ptr<GoalHandle>& goal) {
+        auto result = std::make_shared<Capture::Result>();
+        result->success = true;
+        result->media_uris = {"detection.jpg"};
+        goal->succeed(result);
+      });
+
+  TestContext context(*node);
+  CaptureTaskExecutor capture(context);
+  const auto group = node->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+  capture.initialize("/capture_callback_test", group);
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+  executor.add_node(node);
+  executor.add_node(server_node);
+  ASSERT_TRUE(capture.client()->wait_for_action_server(2s));
+
+  std::vector<std::string> images;
+  const auto timer = node->create_wall_timer(1ms, [&] {
+    Event task;
+    task.task_id = 1;
+    task.monitor_request_id = 1;
+    images = capture.capture_single_detection_image(task, AlarmEvent{}, false);
+    executor.cancel();
+  });
+  executor.spin();
+
+  EXPECT_EQ(images, std::vector<std::string>{"detection.jpg"});
+}
 
 }  // namespace
 }  // namespace inspection_task_plugins

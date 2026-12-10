@@ -175,7 +175,7 @@ void GimbalTaskExecutor::load_parameters() {
 void GimbalTaskExecutor::initialize(
     const std::string& gimbal_action_name, const rclcpp::CallbackGroup::SharedPtr& group) {
   gimbal_action_client_ = rclcpp_action::create_client<control_msgs::action::FollowJointTrajectory>(
-      node_, gimbal_action_name);
+      node_, gimbal_action_name, group);
   gimbal_settings_client_ = node_->create_client<rcl_interfaces::srv::SetParametersAtomically>(
       "/gimbal/set_camera_settings", rclcpp::ServicesQoS(), group);
 
