@@ -1,4 +1,7 @@
 <library path="inspection_task_plugins">
+  <class name="inspection_task_plugins/TrafficControl" type="inspection_task_hub::TrafficControlPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Coordinate external route pause ownership and navigation stop for shared corridors.</description>
+  </class>
   <class name="inspection_task_plugins/ServiceTopic" type="inspection_task_plugins::ServiceTopicPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Execute a Trigger service or publish a String from route YAML.</description>
   </class>

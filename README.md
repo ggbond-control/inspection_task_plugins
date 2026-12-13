@@ -16,10 +16,13 @@
 | --- | --- |
 | `TriggerTask` | 站立（`stand`）、趴下（`lie`）等标准触发动作 |
 | `MotionCommand` | 路线模式、限速（`set_speed_limit`）、步态（`set_gait`）控制 |
+| `TrafficControl` | 共享通道的路线暂停、停车确认和观察者看门狗。默认启用，设定启动参数 `traffic_control_enabled:=false` 可关闭。 |
 | `GimbalTask` | 云台轨迹控制、相机参数设置及双坐标/手动对焦标定（默认标定文件 `config/device_calibration/d1m.yaml`） |
 | `MediaTasks` | 抓拍录像（`capture`）、算法会话启停与告警抓拍 |
 | `AlarmLight` | 声光告警灯控制 |
 | `ServiceTopic` | 通用 `service_topic` 任务，支持 `std_srvs/srv/Trigger` 服务与 `std_msgs/msg/String` 话题 |
+
+`TrafficControl` 提供 `/task_hub/traffic/capabilities`、`/task_hub/traffic/control` 和 `/task_hub/traffic/state`。插件关闭或未安装时，底座会拒绝包含 `route.traffic_control` 的路线。
 
 ### 2. 传感器、属性与健康监控类（`ITaskPlugin`）
 

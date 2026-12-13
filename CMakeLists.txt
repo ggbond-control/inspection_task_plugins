@@ -26,6 +26,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(CURL REQUIRED)
 
 add_library(inspection_task_plugins SHARED
+  src/traffic/traffic_control.cpp
   src/executors/service_topic_plugin.cpp
   src/executors/trigger_task_plugin.cpp
   src/executors/motion_command_plugin.cpp
@@ -76,6 +77,9 @@ install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINA
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(nav2_msgs REQUIRED)
+  ament_add_gtest(traffic_gate_test test/unit/traffic_gate_test.cpp)
+  target_include_directories(traffic_gate_test PRIVATE include)
+  target_link_libraries(traffic_gate_test inspection_task_hub::task_hub_plugin_api)
   ament_add_gtest(async_task_service_test test/unit/async_task_service_test.cpp
     ENV ROS_DOMAIN_ID=190 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
         RMW_IMPLEMENTATION=rmw_fastrtps_cpp)
@@ -164,6 +168,9 @@ if(BUILD_TESTING)
   target_link_libraries(call_num_algo_task_test inspection_task_plugins inspection_task_hub::task_hub_core)
   add_test(NAME call_num_algo_task_test COMMAND call_num_algo_task_test)
   set(task_hub_node "${task_hub_prefix}/lib/inspection_task_hub/task_hub_node")
+  add_test(NAME traffic_gate_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/traffic_gate_chain_test.py "${task_hub_node}")
+  set_tests_properties(traffic_gate_chain_test PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
   add_test(NAME device_calibration_chain_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/device_calibration_chain_test.py "${task_hub_node}")
   set_tests_properties(device_calibration_chain_test PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
