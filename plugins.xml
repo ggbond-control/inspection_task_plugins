@@ -32,6 +32,9 @@
   <class name="inspection_task_plugins/MediaTasks" type="inspection_task_plugins::MediaTasksPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Execute capture tasks and algorithm sessions, including alarm snapshots.</description>
   </class>
+  <class name="inspection_task_plugins/LiveStreamPolicy" type="inspection_task_plugins::LiveStreamPolicyPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Set the external video stream policy at a waypoint.</description>
+  </class>
   <class name="inspection_task_plugins/LocalizationHealth" type="inspection_task_plugins::LocalizationHealthPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Detect sustained localization loss and stop the active route.</description>
   </class>

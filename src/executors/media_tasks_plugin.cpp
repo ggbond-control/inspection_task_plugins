@@ -30,7 +30,7 @@ class MediaTasksPlugin final : public inspection_task_hub::ITaskPlugin {
       static const std::set<std::string> independent{
           "gimbal", "capture", "stand", "lie", "set_perception_mode", "set_obstacle_policy",
           "set_speed_limit", "set_gait", "infrared_alarm", "gas_alarm", "atmospheric_alarm",
-          "ultrahigh_alarm", "thermal_alarm", "acoustic_alarm", "call_algorithm"};
+          "ultrahigh_alarm", "thermal_alarm", "acoustic_alarm", "call_algorithm", "set_live_stream_policy"};
       const auto capture = defaults.tasks.find("capture");
       return capture != defaults.tasks.end() && independent.count(type) == 0
           ? capture->second : TaskFailureHandlingEnum::SKIP;

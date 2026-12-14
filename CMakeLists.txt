@@ -37,6 +37,7 @@ add_library(inspection_task_plugins SHARED
   src/monitoring/sensor_properties.cpp
   src/monitoring/sensor_properties_plugin.cpp
   src/executors/media_tasks_plugin.cpp
+  src/executors/live_stream_policy_plugin.cpp
   src/executors/capture_task_executor.cpp
   src/executors/algorithm_task_executor.cpp
   src/executors/algorithm_result_media_manager.cpp
@@ -204,6 +205,10 @@ if(BUILD_TESTING)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/gimbal_camera_settings_chain_test.py
       "${task_hub_node}")
   set_tests_properties(gimbal_camera_settings_chain_test PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+  add_test(NAME live_stream_policy_chain_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/live_stream_policy_chain_test.py
+      "${task_hub_node}")
+  set_tests_properties(live_stream_policy_chain_test PROPERTIES TIMEOUT 65 RUN_SERIAL TRUE)
   add_test(NAME gimbal_horizon_chain_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/chain/gimbal_horizon_chain_test.py
       "${task_hub_node}")
