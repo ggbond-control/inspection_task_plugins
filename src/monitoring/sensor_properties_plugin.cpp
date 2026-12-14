@@ -1,5 +1,6 @@
-#include <vector>
+#include <chrono>
 #include <mutex>
+#include <vector>
 
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -28,6 +29,19 @@ class SensorPropertiesPlugin final : public inspection_task_hub::ITaskPlugin {
                       return "{\"thermal_camera\":" +
                           inspection_task_hub::thermal_camera_properties(status) + "}";
                     });
+
+    context.register_property("gimbal.fill_light_on", [this]() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return std::chrono::steady_clock::now() - fill_light_received_at_ <
+             std::chrono::seconds(15) ? fill_light_on_ : std::string{};
+    });
+    fill_light_sub_ = node.create_subscription<std_msgs::msg::String>(
+        "/gimbal/fill_light/state", rclcpp::QoS(1).reliable(),
+        [this](const std_msgs::msg::String& message) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          fill_light_on_ = message.data == "true" || message.data == "false" ? message.data : "";
+          fill_light_received_at_ = std::chrono::steady_clock::now();
+        });
 
     overlay_ = node.create_subscription<std_msgs::msg::String>(
         node.get_parameter("acoustic_overlay_stream_status_topic").as_string(), qos_,
@@ -68,9 +82,12 @@ class SensorPropertiesPlugin final : public inspection_task_hub::ITaskPlugin {
   std::string atmospheric_{"{\"online\":false}"};
   std::string acoustic_;
   std::string thermal_;
+  std::string fill_light_on_;
+  std::chrono::steady_clock::time_point fill_light_received_at_{};
   rclcpp::QoS qos_ = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort();
   std::vector<rclcpp::Subscription<Status>::SharedPtr> subscriptions_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr overlay_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr fill_light_sub_;
 };
 
 }  // namespace inspection_task_plugins

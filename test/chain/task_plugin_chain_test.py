@@ -114,6 +114,7 @@ class TaskPluginChain(unittest.TestCase):
         gas = self.node.create_publisher(DiagnosticStatus, '/monitor/gas/status', 10)
         atmospheric = self.node.create_publisher(DiagnosticStatus, '/monitor/atmospheric/status', 10)
         acoustic = self.node.create_publisher(DiagnosticStatus, '/monitor/acoustic/status', 10)
+        fill_light = self.node.create_publisher(String, '/gimbal/fill_light/state', 1)
         gas_reading = DiagnosticStatus(values=[
             KeyValue(key='sensor.1.concentration', value='2.5'),
         ])
@@ -182,6 +183,14 @@ class TaskPluginChain(unittest.TestCase):
                         and snapshot.get('atmospheric_sensor', {}).get('online')
                         and snapshot.get('acoustic', {}).get('source_spl_max_db') == 42
                         for snapshot in properties))
+
+                    self.assertNotIn('fill_light_on', properties[-1]['gimbal'])
+                    self.until(lambda: fill_light.get_subscription_count() > 0)
+                    for value, expected in [('true', True), ('false', False)]:
+                        fill_light.publish(String(data=value))
+                        self.until(lambda: properties[-1]['gimbal'].get('fill_light_on') is expected)
+                    fill_light.publish(String(data='null'))
+                    self.until(lambda: 'fill_light_on' not in properties[-1]['gimbal'])
 
                     def start_route():
                         route_path.write_text(json.dumps(route))
