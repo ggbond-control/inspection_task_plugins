@@ -1,6 +1,7 @@
 #pragma once
 
 #include "executors/task_executor.hpp"
+#include <chrono>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <unordered_map>
@@ -80,6 +81,7 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
   };
   std::mutex algorithm_sessions_mutex_;
   std::unordered_map<std::string, AlgorithmSession> algorithm_sessions_;
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point> orphan_stop_times_;
   AlgorithmResultMediaManager algorithm_result_media_manager_;
   rclcpp_action::Client<inspection_interfaces::action::CaptureMedia>::SharedPtr
       algorithm_capture_action_client_;
@@ -105,6 +107,9 @@ class AlgorithmTaskExecutor final : public ITaskExecutor {
                           const std::string& image_url, const std::string& error);
   void cancel_preparation(const std::shared_ptr<Preparation>& preparation);
   std::string stop_algorithm_mqtt_request(const Event& event, const std::string& reason);
+  void publish_algorithm_stop(const std::string& request_id, uint32_t task_id,
+                              const std::string& algorithm_code, bool streaming,
+                              const std::string& reason);
   void on_algorithm_session_event(
       const inspection_interfaces::msg::AlgorithmSessionEvent::SharedPtr msg);
   void on_algorithm_mqtt_result(const inspection_interfaces::msg::AlgorithmResult::SharedPtr msg);

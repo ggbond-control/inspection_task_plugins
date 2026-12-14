@@ -597,18 +597,25 @@ std::string AlgorithmTaskExecutor::stop_algorithm_mqtt_request(const Event& even
       hooks_.multi_waypoint.stopped(event.task_id, event.execution_id);
     return {};
   }
-  if (!algorithm_command_pub_) return session.request_id;
+  publish_algorithm_stop(session.request_id, session.task_id, session.algo_name,
+                         session.streaming, reason);
+  return session.request_id;
+}
+
+void AlgorithmTaskExecutor::publish_algorithm_stop(
+    const std::string& request_id, uint32_t task_id, const std::string& algorithm_code,
+    bool streaming, const std::string& reason) {
+  if (!algorithm_command_pub_) return;
   inspection_interfaces::msg::AlgorithmCommand command;
   command.command = "stop";
-  command.request_id = session.request_id;
-  command.task_id = session.task_id;
-  command.algorithm_code = session.algo_name;
-  command.streaming = session.streaming;
+  command.request_id = request_id;
+  command.task_id = task_id;
+  command.algorithm_code = algorithm_code;
+  command.streaming = streaming;
   command.reason = reason;
   algorithm_command_pub_->publish(command);
   log_("ALGORITHM", "algorithm MQTT stop queued: requestId=" +
-                                         session.request_id + ", reason=" + reason);
-  return session.request_id;
+                                         request_id + ", reason=" + reason);
 }
 
 void AlgorithmTaskExecutor::on_algorithm_session_event(
@@ -619,7 +626,25 @@ void AlgorithmTaskExecutor::on_algorithm_session_event(
     const auto task = route_id && !route_id->empty() ?
         hooks_.task_definition(msg->task_id) : std::nullopt;
     if (!task || task->task_type != "call_algorithm" || active_route_execution_id_() != route_id) {
-      RCLCPP_WARN(node_.get_logger(), "Ignoring recovered algorithm request %s outside the active route",
+      if (msg->state == "STOP_PENDING" || msg->state == "DRAINING" ||
+          msg->state == "COMPLETED" || msg->state == "FAILED") return;
+
+      constexpr auto cooldown = std::chrono::seconds(8);
+      {
+        std::lock_guard<std::mutex> lock(algorithm_sessions_mutex_);
+        if (algorithm_sessions_.find(msg->request_id) != algorithm_sessions_.end()) return;
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = orphan_stop_times_.begin(); it != orphan_stop_times_.end();) {
+          if (now - it->second >= cooldown) it = orphan_stop_times_.erase(it);
+          else ++it;
+        }
+        if (orphan_stop_times_.find(msg->request_id) != orphan_stop_times_.end()) return;
+        publish_algorithm_stop(msg->request_id, msg->task_id, msg->algorithm_code,
+                               msg->streaming, "recovered_outside_active_route");
+        orphan_stop_times_.emplace(msg->request_id, now);
+      }
+      RCLCPP_WARN(node_.get_logger(),
+                  "Stopping recovered algorithm request %s outside the active route",
                   msg->request_id.c_str());
       return;
     }

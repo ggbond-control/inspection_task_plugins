@@ -18,7 +18,7 @@ os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
 import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rcl_interfaces.srv import SetParameters
-from inspection_interfaces.msg import AlgorithmResult, AlgorithmSessionEvent, PlatformEvent
+from inspection_interfaces.msg import AlgorithmCommand, AlgorithmResult, AlgorithmSessionEvent, PlatformEvent
 from inspection_interfaces.srv import AckAlgorithmResult, StartRoute, ValidateRouteWaypoints
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
@@ -31,6 +31,9 @@ class VisualAlarmTest(unittest.TestCase):
         node = rclpy.create_node('visual_algorithm_alarm_test')
         plays, acks, lights = [], [], []
         platform_events = []
+        commands = []
+        command_sub = node.create_subscription(
+            AlgorithmCommand, '/algorithm_transport/commands', commands.append, 100)
         node.create_subscription(PlatformEvent, '/platform/action_events', platform_events.append, 100)
         reject_audio = False
 
@@ -121,6 +124,10 @@ class VisualAlarmTest(unittest.TestCase):
                     and any(field.identifier == 'request_id' and field.value == request_id
                             for field in event.output_data)]
 
+        def stop_commands(request_id):
+            return [command for command in commands
+                    if command.command == 'stop' and command.request_id == request_id]
+
         release = threading.Event()
 
         class FailedImage(http.server.BaseHTTPRequestHandler):
@@ -148,9 +155,36 @@ class VisualAlarmTest(unittest.TestCase):
                     '-p', 'algorithm_result_image_max_attempts:=1'], stdout=log, stderr=subprocess.STDOUT)
                 try:
                     until(lambda: sessions.get_subscription_count() > 0 and
-                          results.get_subscription_count() > 0, 20)
+                          results.get_subscription_count() > 0 and
+                          command_sub.get_publisher_count() > 0, 20)
                     spin(.5)
-                    session('idle')
+                    session('idle', state='RUNNING')
+                    until(lambda: len(stop_commands('idle')) == 1)
+                    command = stop_commands('idle')[0]
+                    self.assertEqual((command.task_id, command.algorithm_code, command.streaming,
+                                      command.reason),
+                                     (901, 'cable', True, 'recovered_outside_active_route'))
+                    session('idle', state='RUNNING')
+                    spin(2)
+                    session('idle', state='RUNNING')
+                    self.assertEqual(len(stop_commands('idle')), 1)
+                    log.flush()
+                    warning = 'Stopping recovered algorithm request idle outside the active route'
+                    self.assertEqual((Path(temp) / 'node.log').read_text().count(warning), 1)
+                    spin(6)
+                    session('idle', state='RUNNING')
+                    until(lambda: len(stop_commands('idle')) == 2)
+                    log.flush()
+                    self.assertEqual((Path(temp) / 'node.log').read_text().count(warning), 2)
+                    for state in ('STOP_PENDING', 'DRAINING', 'COMPLETED', 'FAILED'):
+                        session('idle-' + state, state=state)
+                        session('idle-' + state, state=state)
+                        self.assertEqual(stop_commands('idle-' + state), [])
+                        session('idle', state=state)
+                    self.assertEqual(len(stop_commands('idle')), 2)
+                    session('pending-start', state='START_PENDING', streaming=False)
+                    until(lambda: len(stop_commands('pending-start')) == 1)
+                    self.assertFalse(stop_commands('pending-start')[0].streaming)
                     result('idle', 1, 1, success=False)
 
                     # Keep the route active while replaying transport sessions for a later task.
@@ -166,7 +200,9 @@ class VisualAlarmTest(unittest.TestCase):
                     until(future.done)
                     self.assertTrue(future.result().success, future.result().message)
 
-                    session('stale', task_id=902)
+                    session('stale', task_id=902, state='RUNNING')
+                    until(lambda: len(stop_commands('stale')) == 1)
+                    self.assertEqual(stop_commands('stale')[0].task_id, 902)
                     result('stale', 1, 1, task_id=902, success=False)
 
                     session('error')
@@ -186,7 +222,10 @@ class VisualAlarmTest(unittest.TestCase):
                                         for field in reported_errors('timeout')[0].output_data))
                     result('timeout', 1, 1, success=False)
 
-                    session('stream')
+                    session('stream', state='RUNNING')
+                    session('stream', state='RUNNING')
+                    session('stream', task_id=902, state='RUNNING')
+                    self.assertEqual(stop_commands('stream'), [])
                     result('stream', 1, 0)
                     result('stream', 2, None, raw='{broken', success=False)
                     result('stream', 3, '1')
