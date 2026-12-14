@@ -265,15 +265,17 @@ class TrafficControlPlugin : public ITaskPlugin {
         value["pause_confirmed"] = traffic_gate_.pause_confirmed && value["route_state"] == static_cast<int>(RouteStateEnum::PAUSED);
         value["alarm_active"] = hooks_.alarm_active();
         value["navigation_stopped"] = hooks_.navigation_stopped();
-        if (const auto pose = hooks_.odometry_pose())
+        if (const auto observation = hooks_.odometry_observation())
         {
-            const int64_t stamp = int64_t(pose->header.stamp.sec) * 1000000000LL + pose->header.stamp.nanosec;
-            const auto now = value["stamp_ns"].get<int64_t>();
-            const auto& point = pose->pose.position;
-            if (stamp > 0 && stamp <= now + 250000000LL && now - stamp <= 500000000LL &&
-                !pose->header.frame_id.empty() && std::isfinite(point.x) && std::isfinite(point.y))
+            const auto received = observation->received_at;
+            const int64_t stamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                received.time_since_epoch()).count();
+            const auto& pose = observation->pose;
+            const auto& point = pose.pose.position;
+            if (std::chrono::steady_clock::now() - received <= 500ms &&
+                !pose.header.frame_id.empty() && std::isfinite(point.x) && std::isfinite(point.y))
             {
-                value["pose"] = {{"map_id", pose->header.frame_id}, {"stamp_ns", stamp},
+                value["pose"] = {{"map_id", pose.header.frame_id}, {"stamp_ns", stamp},
                                  {"sequence", stamp}, {"position", {point.x, point.y}}};
             }
         }
