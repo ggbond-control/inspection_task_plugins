@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
+#include <stdexcept>
+#include <yaml-cpp/yaml.h>
 #include <utility>
 
 #include <pluginlib/class_list_macros.hpp>
@@ -54,6 +57,29 @@ std::optional<uint32_t> smoke_detection_duration(const rclcpp::Client<rcl_interf
 }
 
 
+std::optional<double> acoustic_task_threshold(const std::map<std::string, std::string>& params) {
+  const auto it = params.find("thresholds");
+  if (it == params.end()) return std::nullopt;
+  if (params.count("spl_alarm_threshold_db")) {
+    throw std::invalid_argument("Specify thresholds or spl_alarm_threshold_db, not both");
+  }
+  const auto entries = YAML::Load(it->second);
+  if (!entries.IsSequence() || entries.size() != 1) {
+    throw std::invalid_argument("Acoustic thresholds requires exactly one sound pressure rule");
+  }
+  const auto entry = entries[0];
+  const auto rule = entry["rule"];
+  if (entry["metric"].as<std::string>() != "sound_pressure_level" ||
+      entry["unit"].as<std::string>() != "dB" || !rule.IsMap() || rule.size() != 1) {
+    throw std::invalid_argument("Acoustic threshold requires sound_pressure_level, dB and rule.max");
+  }
+  const auto value = rule["max"].as<double>();
+  if (!std::isfinite(value) || value <= 0.0 || value > 200.0) {
+    throw std::invalid_argument("Acoustic rule.max must be greater than 0 and at most 200 dB");
+  }
+  return value;
+}
+
 class AcousticMonitor final : public IMonitor {
  public:
   AcousticMonitor(TaskPluginContext& context, TaskPluginContext::SensorAlarmHooks hooks)
@@ -79,7 +105,8 @@ class AcousticMonitor final : public IMonitor {
     }
     if (!parameters.empty()) {
       acoustic_set_parameters_client_ = node.create_client<rcl_interfaces::srv::SetParameters>(
-          parameters, rmw_qos_profile_services_default, group_);
+          parameters.substr(0, parameters.find_last_of('/') + 1) + "set_task_thresholds",
+          rmw_qos_profile_services_default, group_);
     }
     subscription_ = node.create_subscription<diagnostic_msgs::msg::DiagnosticStatus>(
         node.get_parameter("acoustic_status_topic").as_string(),
@@ -88,6 +115,10 @@ class AcousticMonitor final : public IMonitor {
 
   bool start(const Event& event, ReportSample) override {
     const bool started = call_trigger_service(logger_, log_, start_, "acoustic_start", acoustic_timeout_);
+    if (started && !configure_acoustic_monitor(event)) {
+      stop();
+      return false;
+    }
     activate_(event, started);
     if (started) RCLCPP_INFO(logger_, "声纹监控已激活: task_type=%s", event.alarm_type.c_str());
     else RCLCPP_ERROR(logger_, "声纹传感器启动失败，声纹监控保持未激活");
@@ -105,9 +136,12 @@ class AcousticMonitor final : public IMonitor {
   }
 
   bool configure_acoustic_monitor(const Event& event) {
-    if (!acoustic_set_parameters_client_) {
-      RCLCPP_WARN(logger_, "声纹参数服务客户端未配置，使用节点默认参数");
-      return true;
+    std::optional<double> task_threshold;
+    try {
+      task_threshold = acoustic_task_threshold(event.task_parameters);
+    } catch (const std::exception& error) {
+      RCLCPP_ERROR(logger_, "声纹任务阈值无效: %s", error.what());
+      return false;
     }
     auto get_number = [this, &event](const char* key, double* value) {
       const auto it = event.task_parameters.find(key);
@@ -131,11 +165,12 @@ class AcousticMonitor final : public IMonitor {
     double spl_threshold = 0.0;
     const bool has_lower = event.task_parameters.count("freq_lower") != 0;
     const bool has_upper = event.task_parameters.count("freq_upper") != 0;
-    const bool has_threshold = event.task_parameters.count("spl_alarm_threshold_db") != 0;
+    const bool has_threshold = task_threshold || event.task_parameters.count("spl_alarm_threshold_db") != 0;
     if (!get_number("freq_lower", &freq_lower) || !get_number("freq_upper", &freq_upper) ||
         !get_number("spl_alarm_threshold_db", &spl_threshold)) {
       return false;
     }
+    if (task_threshold) spl_threshold = *task_threshold;
     if (has_lower && freq_lower <= 0.0) {
       RCLCPP_WARN(logger_, "声纹参数 freq_lower 必须大于 0");
       return false;
@@ -148,13 +183,14 @@ class AcousticMonitor final : public IMonitor {
       RCLCPP_WARN(logger_, "声纹参数 freq_upper 必须大于 freq_lower");
       return false;
     }
-    if (has_threshold && (spl_threshold < 0.0 || spl_threshold > 200.0)) {
-      RCLCPP_WARN(logger_, "声纹参数 spl_alarm_threshold_db 必须在 0 到 200 之间");
+    if (has_threshold && (spl_threshold <= 0.0 || spl_threshold > 200.0)) {
+      RCLCPP_WARN(logger_, "声纹参数 spl_alarm_threshold_db 必须大于 0 且不超过 200");
       return false;
     }
     if (!has_lower && !has_upper && !has_threshold) return true;
 
-    if (!acoustic_set_parameters_client_->wait_for_service(acoustic_timeout_)) {
+    if (!acoustic_set_parameters_client_ ||
+        !acoustic_set_parameters_client_->wait_for_service(acoustic_timeout_)) {
       RCLCPP_WARN(logger_, "声纹参数服务不可用");
       return false;
     }
@@ -185,7 +221,7 @@ class AcousticMonitor final : public IMonitor {
       return false;
     }
     const auto response = future.get();
-    if (!response || response->results.empty()) {
+    if (!response || response->results.size() != request->parameters.size()) {
       RCLCPP_WARN(logger_, "声纹参数服务返回空结果");
       return false;
     }
@@ -215,6 +251,78 @@ class AcousticMonitor final : public IMonitor {
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr subscription_;
 };
 
+using ThresholdRequest = rcl_interfaces::srv::SetParameters;
+
+ThresholdRequest::Request::SharedPtr task_threshold_request(
+    const std::string& type, const std::map<std::string, std::string>& parameters) {
+  const auto it = parameters.find("thresholds");
+  if (it == parameters.end()) return {};
+  const auto thresholds = YAML::Load(it->second);
+  if (!thresholds.IsSequence() || thresholds.size() == 0) {
+    throw std::invalid_argument("data.thresholds must be a nonempty list");
+  }
+  auto request = std::make_shared<ThresholdRequest::Request>();
+  std::set<std::string> keys;
+  const bool gas = type == "gas_alarm";
+  const std::map<std::string, std::string> atmospheric_units{
+      {"temperature", "C"}, {"humidity", "%RH"}, {"pm1", "ug/m3"},
+      {"pm25", "ug/m3"}, {"pm10", "ug/m3"}, {"smoke", "ppm"}};
+  for (const auto& entry : thresholds) {
+    const auto metric = entry["metric"].as<std::string>();
+    const auto unit = entry["unit"].as<std::string>();
+    const auto rule = entry["rule"];
+    std::string key = metric;
+    if (gas) {
+      const int station = entry["sensor_id"].as<int>();
+      if (metric != "co_concentration" && metric != "concentration") {
+        throw std::invalid_argument("Gas threshold metric must be concentration or co_concentration");
+      }
+      if (station < 1 || station > 247 || unit.empty()) {
+        throw std::invalid_argument("Gas threshold requires a valid sensor_id and unit");
+      }
+      key = std::to_string(station);
+    } else if (atmospheric_units.count(metric) == 0 || atmospheric_units.at(metric) != unit) {
+      throw std::invalid_argument("Unknown atmospheric metric or unit: " + metric);
+    }
+    const double low = rule[gas ? "low_alarm" : "min"].as<double>();
+    const double high = rule[gas ? "high_alarm" : "max"].as<double>();
+    if (!std::isfinite(low) || !std::isfinite(high) || low > high ||
+        (gas && (low < 0 || low == high)) || !keys.insert(key).second) {
+      throw std::invalid_argument("Invalid or duplicate task threshold: " + key);
+    }
+    auto& parameter = request->parameters.emplace_back();
+    parameter.name = gas ? key + ":" + unit + ":" + metric : key;
+    parameter.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY;
+    parameter.value.double_array_value = {low, high};
+  }
+  return request;
+}
+
+bool apply_task_thresholds(const rclcpp::Client<ThresholdRequest>::SharedPtr& client,
+                           const ThresholdRequest::Request::SharedPtr& request,
+                           const rclcpp::Logger& logger) {
+  using namespace std::chrono_literals;
+  if (!client || !client->wait_for_service(1s)) {
+    RCLCPP_ERROR(logger, "Task threshold service is unavailable");
+    return false;
+  }
+  auto future = client->async_send_request(request);
+  if (future.wait_for(3s) != std::future_status::ready) {
+    client->remove_pending_request(future);
+    RCLCPP_ERROR(logger, "Task threshold request timed out");
+    return false;
+  }
+  const auto response = future.get();
+  if (!response || response->results.size() != request->parameters.size()) return false;
+  for (const auto& result : response->results) {
+    if (!result.successful) {
+      RCLCPP_ERROR(logger, "Task threshold rejected: %s", result.reason.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+
 void register_gas_monitor(TaskPluginContext& context, const std::string& type,
                           const std::string& prefix, const std::string& name,
                           const std::string& error_name, const std::string& start_failure,
@@ -233,14 +341,32 @@ void register_gas_monitor(TaskPluginContext& context, const std::string& type,
     RCLCPP_INFO(logger, "%s已停用", name.c_str());
     return stopped;
   };
+  const bool supports_thresholds = type == "gas_alarm" || type == "atmospheric_alarm";
+  auto group = supports_thresholds ?
+      context.node().create_callback_group(rclcpp::CallbackGroupType::Reentrant) : nullptr;
+  auto thresholds_client = group ? context.node().create_client<ThresholdRequest>(
+      prefix + "/set_task_thresholds", rmw_qos_profile_services_default, group) : nullptr;
   auto monitor = std::make_shared<SensorMonitor>(
-      [device, activate = hooks.activate, logger, name, start_failure](const Event& event) {
-        activate(event, true);
+      [device, activate = hooks.activate, logger, name, start_failure,
+       type, thresholds_client, group, stop](const Event& event) {
+        ThresholdRequest::Request::SharedPtr request;
+        try {
+          if (thresholds_client) request = task_threshold_request(type, event.task_parameters);
+        } catch (const std::exception& error) {
+          RCLCPP_ERROR(logger, "Invalid task thresholds: %s", error.what());
+          return false;
+        }
+        if (!request) activate(event, true);
         if (!device->start_with_retry()) {
           activate(event, false);
           RCLCPP_ERROR(logger, "%s", start_failure.c_str());
           return false;
         }
+        if (request && !apply_task_thresholds(thresholds_client, request, logger)) {
+          stop();
+          return false;
+        }
+        if (request) activate(event, true);
         RCLCPP_INFO(logger, "%s已激活: task_id=%u, alarm_handling=%s",
                     name.c_str(), event.task_id, event.pause_route ? "pause" : "skip");
         return true;
@@ -403,8 +529,46 @@ class SensorMonitorPlugin final : public ITaskPlugin {
       context.register_config(type, task_config::parse_thermal, task_config::thermal_config_options());
     }
     context.register_route_validator([](const RouteDef& route) {
-      for (const auto& waypoint : route.waypoints) {
-        for (const auto& task : waypoint.tasks) {
+      struct MonitorInterval {
+        const TaskDef* task;
+        size_t end;
+      };
+      std::vector<MonitorInterval> intervals;
+      for (size_t index = 0; index < route.waypoints.size(); ++index) {
+        for (const auto& task : route.waypoints[index].tasks) {
+          if (task.task_type == "acoustic_alarm") {
+            try {
+              acoustic_task_threshold(task.parameters);
+            } catch (const std::exception& error) {
+              throw std::invalid_argument("Task " + std::to_string(task.task_id) +
+                                          " data.thresholds: " + error.what());
+            }
+          }
+          if (task.task_type == "gas_alarm" || task.task_type == "atmospheric_alarm") {
+            try {
+              task_threshold_request(task.task_type, task.parameters);
+            } catch (const std::exception& error) {
+              throw std::invalid_argument("Task " + std::to_string(task.task_id) +
+                                          " data.thresholds: " + error.what());
+            }
+            for (const auto& previous : intervals) {
+              if (previous.task->task_type == task.task_type && index <= previous.end &&
+                  (task.multi_waypoint || previous.task->multi_waypoint) &&
+                  (task.parameters.count("thresholds") ||
+                   previous.task->parameters.count("thresholds"))) {
+                throw std::invalid_argument("Overlapping tasks share task thresholds: " +
+                    std::to_string(previous.task->task_id) + ", " + std::to_string(task.task_id));
+              }
+            }
+            size_t end = index;
+            if (task.multi_waypoint) {
+              const auto target = std::find_if(route.waypoints.begin(), route.waypoints.end(),
+                  [&](const auto& waypoint) { return waypoint.waypoint_id == task.end_waypoint_id; });
+              end = target == route.waypoints.end() ? route.waypoints.size() - 1 :
+                  static_cast<size_t>(target - route.waypoints.begin());
+            }
+            intervals.push_back({&task, end});
+          }
           if (task.task_capabilities().uses_standard_alarm_events) {
             RCLCPP_INFO(rclcpp::get_logger("RouteManager"),
                         "解析报警检测任务: type=%s", task.task_type.c_str());
@@ -419,13 +583,6 @@ class SensorMonitorPlugin final : public ITaskPlugin {
     options.uses_hub_alarm_output = true;
     options.stop_on_charge = true;
     options.error_name = "声纹检测失败";
-    options.configure = [acoustic, error = context.error_event_callback(),
-                         logger = node.get_logger()](const Event& event) {
-      if (acoustic->configure_acoustic_monitor(event)) return true;
-      RCLCPP_ERROR(logger, "acoustic parameter configuration failed: task_id=%u", event.task_id);
-      error(event, "acoustic_alarm.error", "声纹检测失败", "acoustic parameter configuration failed");
-      return false;
-    };
     context.register_sensor_monitor("acoustic_alarm", std::move(acoustic), std::move(options));
   }
 };

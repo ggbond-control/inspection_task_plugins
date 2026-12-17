@@ -49,6 +49,7 @@ class GimbalTaskExecutor final : public ITaskExecutor, public ITaskPlugin {
   TaskPluginContext::TaskResult result_;
   TaskPluginContext::ActiveGoalHooks goals_;
   TaskPluginContext::GimbalHooks gimbal_;
+  std::function<std::optional<TaskDef>(uint32_t)> task_definition_;
   std::mutex action_future_mutex_;
   std::vector<std::shared_future<GoalHandleFollowJointTrajectory::SharedPtr>> gimbal_goal_futures_;
   rclcpp_action::Client<FollowJointTrajectory>::SharedPtr gimbal_action_client_;
@@ -144,6 +145,7 @@ void GimbalTaskExecutor::initialize(TaskPluginContext& context) {
   result_ = context.task_result_callback();
   goals_ = context.active_goal_hooks();
   gimbal_ = context.gimbal_hooks();
+  task_definition_ = context.media_task_hooks().task_definition;
   callback_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
   load_parameters();
   initialize(node_->get_parameter("gimbal_action_name").as_string(), callback_group_);
@@ -301,6 +303,16 @@ bool GimbalTaskExecutor::poll_gimbal_pose(const Event& event) {
           << ", max_pitch_deg=" << max_pitch * 180.0 / pi;
   if (!rejection.empty()) {
     message << ", " << rejection;
+  }
+  if (!samples.empty() && task_definition_) {
+    const auto task = task_definition_(event.task_id);
+    if (task && task->retry_count >= task->max_retry) {
+      const auto detail = "Using latest valid pose on final gimbal attempt: " + message.str();
+      RCLCPP_WARN(node_->get_logger(), "%s", detail.c_str());
+      log_("GIMBAL", detail);
+      dispatch_gimbal_task(event, &samples.back());
+      return true;
+    }
   }
   RCLCPP_WARN(node_->get_logger(), "%s", message.str().c_str());
   error_(event, "gimbal.error", "云台控制失败", message.str());
