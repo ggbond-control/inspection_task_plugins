@@ -1,14 +1,15 @@
 #pragma once
 
+#include <yaml-cpp/yaml.h>
+
+#include <atomic>
 #include <chrono>
 #include <iomanip>
+#include <nlohmann/json.hpp>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-
-#include <nlohmann/json.hpp>
-#include <yaml-cpp/yaml.h>
 
 namespace inspection_task_hub
 {
@@ -28,7 +29,7 @@ namespace inspection_task_hub
         }
         nlohmann::json capabilities() const
         {
-            return {{"instance_id", instance_id_}, {"owned_pause", true}};
+          return {{"instance_id", instance_id_}, {"owned_pause", true}, {"runtime_insertion", true}};
         }
         const std::string &instance_id() const { return instance_id_; }
         void configure(const YAML::Node& marker, const std::string &route_name)
@@ -38,6 +39,7 @@ namespace inspection_task_hub
             sequence = 0;
             last_command = nlohmann::json();
             pause_confirmed = false;
+            completion_authorized = false;
             if (!marker.IsDefined())
                 return;
             const auto value = marker["context"];
@@ -66,6 +68,7 @@ namespace inspection_task_hub
         bool last_success = false;
         std::string last_reason;
         bool pause_confirmed = false;
+        std::atomic<bool> completion_authorized{false};
         std::chrono::steady_clock::time_point deadline{};
 
     private:

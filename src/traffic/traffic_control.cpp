@@ -1,16 +1,15 @@
-#include "traffic/traffic_gate.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <map>
-
 #include <pluginlib/class_list_macros.hpp>
-#include <rclcpp/rclcpp.hpp>
 #include <rcl_interfaces/srv/set_parameters_atomically.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <set>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include "plugins/task_plugin.hpp"
+#include "traffic/traffic_gate.hpp"
 
 namespace inspection_task_hub {
 namespace {
@@ -38,14 +37,29 @@ void validate_traffic_config(const YAML::Node& marker) {
     throw std::runtime_error("TRAFFIC_CONTROL_UNAVAILABLE: invalid traffic configuration digest");
 }
 
-class TrafficControlPlugin : public ITaskPlugin {
+class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
  public:
   void initialize(TaskPluginContext& ctx) override;
+  std::vector<TaskExecutorRoute> routes() const override { return {{"traffic_wait", "traffic_wait"}}; }
+  void execute(const Event& event, ExecutorContext&) override {
+    std::lock_guard<std::mutex> lock(wait_mutex_);
+    wait_event_ = event;
+  }
+  void cancel() override {
+    std::lock_guard<std::mutex> lock(wait_mutex_);
+    wait_event_.reset();
+  }
+  void on_pause() override { cancel(); }
 
  private:
   rclcpp::Node* node_ = nullptr;
   TaskPluginContext::ControlPlaneHooks hooks_;
   TrafficGate traffic_gate_;
+  TaskPluginContext::TaskResult task_result_;
+  std::mutex wait_mutex_;
+  std::optional<Event> wait_event_;
+  std::set<uint32_t> authorized_waits_;
+  std::map<std::string, nlohmann::json> insertions_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr traffic_capabilities_service_;
   rclcpp::Service<Control>::SharedPtr traffic_control_service_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr traffic_state_pub_;
@@ -62,6 +76,17 @@ class TrafficControlPlugin : public ITaskPlugin {
         node_ = &ctx.node();
         if (!node_->declare_parameter<bool>("traffic_control_enabled", true)) return;
         hooks_ = ctx.control_plane_hooks();
+        TaskConfigOptions wait_options;
+        wait_options.execution.event_type = "traffic_wait";
+        wait_options.execution.runtime_timeout = true;
+        wait_options.execution.restart_after_pause = true;
+        wait_options.execution.result_display_name = "窄路授权等待";
+        ctx.register_config(
+            "traffic_wait", [](TaskDef&, const YAML::Node&, const YAML::Node&) {}, wait_options);
+        ctx.register_executor(*this);
+        task_result_ = ctx.task_result_callback();
+        hooks_.set_route_completion_guard(
+            [this]() { return !traffic_gate_.enabled() || traffic_gate_.completion_authorized.load(); });
         const auto group = ctx.reentrant_callback_group();
         ctx.register_route_config(kField, {
             [](const YAML::Node& value, RouteDef& route) {
@@ -73,6 +98,12 @@ class TrafficControlPlugin : public ITaskPlugin {
         hooks_.on_route_start([this](const RouteDef& route) {
             try {
                 traffic_gate_.configure(traffic_config(route), route.route_name);
+                cancel();
+                insertions_.clear();
+                {
+                  std::lock_guard<std::mutex> lock(wait_mutex_);
+                  authorized_waits_.clear();
+                }
             } catch (const std::exception& error) {
                 throw std::runtime_error(std::string("TRAFFIC_CONFIGURATION_FAILED: ") + error.what());
             }
@@ -140,19 +171,28 @@ class TrafficControlPlugin : public ITaskPlugin {
         {
             const std::map<std::string, uint8_t> fields = {
                 {"command", 4}, {"route_name", 4}, {"execution_id", 4}, {"instance_id", 4}, {"owner", 4}, {"command_sequence", 2}, {"pause_generation", 2}, {"issued_ns", 2}, {"valid_until_ns", 2}};
+            const std::map<std::string, uint8_t> optional_fields = {
+                {"waypoints", 4}, {"task_id", 2}, {"operation_id", 4}};
             nlohmann::json value;
             for (const auto &parameter : request->parameters)
             {
                 const auto found = fields.find(parameter.name);
-                if (found == fields.end() || parameter.value.type != found->second || value.contains(parameter.name))
-                    throw std::runtime_error("invalid/duplicate traffic control parameter");
+                const auto optional = optional_fields.find(parameter.name);
+                const auto expected_type = found != fields.end()               ? found->second
+                                           : optional != optional_fields.end() ? optional->second
+                                                                               : 0;
+                if (expected_type == 0 || parameter.value.type != expected_type ||
+                    value.contains(parameter.name))
+                  throw std::runtime_error("invalid/duplicate traffic control parameter");
                 if (parameter.value.type == 4)
                     value[parameter.name] = parameter.value.string_value;
                 else
                     value[parameter.name] = parameter.value.integer_value;
             }
-            if (value.size() != fields.size() || !traffic_gate_.enabled())
-                throw std::runtime_error("traffic control is not enabled for this route");
+            if (!std::all_of(fields.begin(), fields.end(),
+                             [&](const auto& field) { return value.contains(field.first); }) ||
+                value.size() < fields.size() || !traffic_gate_.enabled())
+              throw std::runtime_error("traffic control is not enabled for this route");
             const auto nav = nlohmann::json::parse(hooks_.navigation_results_json());
             if (value["route_name"] != nav.at("route_name") || value["execution_id"] != nav.at("execution_id") ||
                 value["instance_id"] != traffic_gate_.instance_id() || value["owner"] != traffic_gate_.context["owner"])
@@ -173,6 +213,11 @@ class TrafficControlPlugin : public ITaskPlugin {
                 return; // Duplicate calls do not repeat cancellation or extend liveness.
             }
             const auto command = value["command"].get<std::string>();
+            for (const auto& field : optional_fields) {
+              if (value.contains(field.first) && !((command == "insert" && field.first != "task_id") ||
+                                                   (command == "authorize_wait" && field.first == "task_id")))
+                throw std::runtime_error("交通命令包含不适用的参数");
+            }
             const auto owner = value["owner"].get<std::string>();
             const auto state = hooks_.route_state();
             bool success = false;
@@ -207,10 +252,100 @@ class TrafficControlPlugin : public ITaskPlugin {
             {
                 success = true;
                 reason = "Traffic observer alive";
-            }
-            else
-            {
-                reason = "Traffic command unsupported for current route state";
+            } else if (command == "insert") {
+              const auto operation_id = value.value("operation_id", std::string{});
+              if (operation_id.empty() || operation_id.size() > 128)
+                throw std::runtime_error("插入命令缺少有效 operation_id");
+              const auto previous = insertions_.find(operation_id);
+              if (previous != insertions_.end()) {
+                if (previous->second.at("waypoints") != value.at("waypoints"))
+                  throw std::runtime_error("同一插入操作内容不一致");
+                response->result.successful = true;
+                response->result.reason = previous->second.at("result").dump();
+                return;
+              }
+              if (!value.contains("waypoints") || !value["waypoints"].is_string())
+                throw std::runtime_error("交通插入命令缺少 waypoints JSON");
+              auto additions_json = nlohmann::json::parse(value["waypoints"].get<std::string>());
+              if (!additions_json.is_array() || additions_json.empty() || additions_json.size() > 2)
+                throw std::runtime_error("交通插入段必须包含一个或两个航点");
+              std::vector<TrafficWaypoint> additions;
+              for (const auto& item : additions_json) {
+                if (!item.is_object() || !item.contains("map_id") || !item["map_id"].is_string() ||
+                    !item.contains("position") || !item["position"].is_array() ||
+                    item["position"].size() != 3 || !item.contains("orientation") ||
+                    !item["orientation"].is_array() || item["orientation"].size() != 4 ||
+                    item.contains("yaw") ||
+                    !std::all_of(item["orientation"].begin(), item["orientation"].end(),
+                                 [](const auto& component) { return component.is_number(); }) ||
+                    (item.contains("wait") && !item["wait"].is_boolean()))
+                  throw std::runtime_error("交通插入航点格式无效");
+                TrafficWaypoint waypoint;
+                waypoint.map_id = item["map_id"].get<std::string>();
+                waypoint.x = item["position"][0].get<double>();
+                waypoint.y = item["position"][1].get<double>();
+                waypoint.z = item["position"][2].get<double>();
+                waypoint.orientation = item["orientation"].get<std::array<double, 4>>();
+                waypoint.wait_for_authorization = item.value("wait", false);
+                additions.push_back(std::move(waypoint));
+              }
+              for (const auto& waypoint : additions)
+                if (waypoint.map_id.empty() || !std::isfinite(waypoint.x) || !std::isfinite(waypoint.y) ||
+                    !std::isfinite(waypoint.z))
+                  throw std::runtime_error("交通插入航点坐标无效");
+              const auto before_insert = hooks_.owner_pause_state();
+              if (hooks_.route_state() == RouteStateEnum::PAUSED && !hooks_.navigation_stopped())
+                throw std::runtime_error("插入前停车未确认");
+              const bool was_running = hooks_.route_state() == RouteStateEnum::RUNNING;
+              if (was_running && before_insert.value("waypoint_state", 0) ==
+                                     static_cast<int>(WaypointStateEnum::NAVIGATING)) {
+                if (!pause_traffic_route()) throw std::runtime_error("插入前无法确认原导航已停止");
+              }
+              const auto inserted = hooks_.insert_traffic_waypoints(additions);
+              traffic_gate_.completion_authorized = false;
+              nlohmann::json reply{{"waypoint_ids", inserted.waypoint_ids},
+                                   {"wait_task_ids", inserted.wait_task_ids}};
+              insertions_[operation_id] = {{"waypoints", value["waypoints"]}, {"result", reply}};
+              reason = reply.dump();
+              success = true;
+              const auto paused = hooks_.owner_pause_state();
+              if (was_running && paused.value("route_state", 0) == static_cast<int>(RouteStateEnum::PAUSED) &&
+                  paused.value("owner", std::string{}) == owner && !paused.value("other_pause", true)) {
+                const auto generation = paused.value("pause_generation", uint64_t{0});
+                if (hooks_.resume_with_owner(owner, generation)) traffic_gate_.pause_confirmed = false;
+              }
+            } else if (command == "authorize_wait") {
+              if (!value.contains("task_id") || value["task_id"].get<int64_t>() <= 0 ||
+                  value["task_id"].get<int64_t>() > UINT32_MAX)
+                throw std::runtime_error("授权等待命令缺少有效 task_id");
+              if (value.value("valid_until_ns", int64_t{0}) <= now ||
+                  value.value("valid_until_ns", int64_t{0}) > now + 1000000000LL || hooks_.alarm_active() ||
+                  hooks_.route_state() != RouteStateEnum::RUNNING)
+                throw std::runtime_error("等待授权已过期或路线当前禁止通行");
+              std::optional<Event> event;
+              {
+                std::lock_guard<std::mutex> lock(wait_mutex_);
+                const auto task_id = value["task_id"].get<uint32_t>();
+                success = authorized_waits_.count(task_id) != 0;
+                if (wait_event_ && wait_event_->task_id == task_id) {
+                  event = std::move(wait_event_);
+                  wait_event_.reset();
+                  authorized_waits_.insert(task_id);
+                  success = true;
+                }
+              }
+              if (event) task_result_(*event, true, "已获得窄路通行许可");
+              reason = success ? "窄路等待已获准" : "TaskHub 未找到匹配的活动交通等待动作";
+            } else if (command == "complete") {
+              const auto nav_result = nlohmann::json::parse(hooks_.navigation_results_json());
+              if (!hooks_.owner_pause_state().value("route_tail", false) ||
+                  !nav_result.value("pending_waypoint_ids", nlohmann::json::array()).empty())
+                throw std::runtime_error("仍有未完成航点，不能结束交通路线");
+              traffic_gate_.completion_authorized = true;
+              success = true;
+              reason = "交通路线收尾已确认";
+            } else {
+              reason = "Traffic command unsupported for current route state";
             }
             traffic_gate_.sequence = static_cast<uint64_t>(sequence);
             traffic_gate_.last_command = value;
@@ -263,6 +398,13 @@ class TrafficControlPlugin : public ITaskPlugin {
         value["sequence"] = ++traffic_gate_.observation_sequence;
         value["stamp_ns"] = node_->now().nanoseconds();
         value["pause_confirmed"] = traffic_gate_.pause_confirmed && value["route_state"] == static_cast<int>(RouteStateEnum::PAUSED);
+        value["completion_authorized"] = traffic_gate_.completion_authorized.load();
+        const auto navigation = nlohmann::json::parse(hooks_.navigation_results_json());
+        value["reached_waypoint_ids"] = navigation.at("reached_waypoint_ids");
+        {
+          std::lock_guard<std::mutex> lock(wait_mutex_);
+          value["waiting_task_id"] = wait_event_ ? wait_event_->task_id : 0;
+        }
         value["alarm_active"] = hooks_.alarm_active();
         value["navigation_stopped"] = hooks_.navigation_stopped();
         if (const auto observation = hooks_.odometry_observation())
@@ -275,8 +417,10 @@ class TrafficControlPlugin : public ITaskPlugin {
             if (std::chrono::steady_clock::now() - received <= 500ms &&
                 !pose.header.frame_id.empty() && std::isfinite(point.x) && std::isfinite(point.y))
             {
-                value["pose"] = {{"map_id", pose.header.frame_id}, {"stamp_ns", stamp},
-                                 {"sequence", stamp}, {"position", {point.x, point.y}}};
+              value["pose"] = {{"map_id", pose.header.frame_id},
+                               {"stamp_ns", stamp},
+                               {"sequence", stamp},
+                               {"position", {point.x, point.y, std::isfinite(point.z) ? point.z : 0.0}}};
             }
         }
         std_msgs::msg::String message;
