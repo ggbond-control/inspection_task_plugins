@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -57,25 +58,40 @@ std::optional<uint32_t> smoke_detection_duration(const rclcpp::Client<rcl_interf
 }
 
 
+double threshold_number(const std::string& text, const std::string& field) {
+  try {
+    size_t end = 0;
+    const auto value = std::stod(text, &end);
+    if (end == text.size() && std::isfinite(value)) return value;
+  } catch (const std::logic_error&) {}
+  throw std::invalid_argument(field + " must be a finite number");
+}
+
 std::optional<double> acoustic_task_threshold(const std::map<std::string, std::string>& params) {
   const auto it = params.find("thresholds");
-  if (it == params.end()) return std::nullopt;
-  if (params.count("spl_alarm_threshold_db")) {
+  const auto flat = params.find("spl_alarm_threshold_db");
+  if (it != params.end() && flat != params.end()) {
     throw std::invalid_argument("Specify thresholds or spl_alarm_threshold_db, not both");
   }
-  const auto entries = YAML::Load(it->second);
-  if (!entries.IsSequence() || entries.size() != 1) {
-    throw std::invalid_argument("Acoustic thresholds requires exactly one sound pressure rule");
+  if (it == params.end() && flat == params.end()) return std::nullopt;
+  double value;
+  if (flat != params.end()) {
+    value = threshold_number(flat->second, flat->first);
+  } else {
+    const auto entries = YAML::Load(it->second);
+    if (!entries.IsSequence() || entries.size() != 1) {
+      throw std::invalid_argument("Acoustic thresholds requires exactly one sound pressure rule");
+    }
+    const auto entry = entries[0];
+    const auto rule = entry["rule"];
+    if (entry["metric"].as<std::string>() != "sound_pressure_level" ||
+        entry["unit"].as<std::string>() != "dB" || !rule.IsMap() || rule.size() != 1) {
+      throw std::invalid_argument("Acoustic threshold requires sound_pressure_level, dB and rule.max");
+    }
+    value = rule["max"].as<double>();
   }
-  const auto entry = entries[0];
-  const auto rule = entry["rule"];
-  if (entry["metric"].as<std::string>() != "sound_pressure_level" ||
-      entry["unit"].as<std::string>() != "dB" || !rule.IsMap() || rule.size() != 1) {
-    throw std::invalid_argument("Acoustic threshold requires sound_pressure_level, dB and rule.max");
-  }
-  const auto value = rule["max"].as<double>();
   if (!std::isfinite(value) || value <= 0.0 || value > 200.0) {
-    throw std::invalid_argument("Acoustic rule.max must be greater than 0 and at most 200 dB");
+    throw std::invalid_argument("spl_alarm_threshold_db must be greater than 0 and at most 200 dB");
   }
   return value;
 }
@@ -162,15 +178,11 @@ class AcousticMonitor final : public IMonitor {
 
     double freq_lower = 0.0;
     double freq_upper = 0.0;
-    double spl_threshold = 0.0;
     const bool has_lower = event.task_parameters.count("freq_lower") != 0;
     const bool has_upper = event.task_parameters.count("freq_upper") != 0;
-    const bool has_threshold = task_threshold || event.task_parameters.count("spl_alarm_threshold_db") != 0;
-    if (!get_number("freq_lower", &freq_lower) || !get_number("freq_upper", &freq_upper) ||
-        !get_number("spl_alarm_threshold_db", &spl_threshold)) {
+    if (!get_number("freq_lower", &freq_lower) || !get_number("freq_upper", &freq_upper)) {
       return false;
     }
-    if (task_threshold) spl_threshold = *task_threshold;
     if (has_lower && freq_lower <= 0.0) {
       RCLCPP_WARN(logger_, "声纹参数 freq_lower 必须大于 0");
       return false;
@@ -183,11 +195,7 @@ class AcousticMonitor final : public IMonitor {
       RCLCPP_WARN(logger_, "声纹参数 freq_upper 必须大于 freq_lower");
       return false;
     }
-    if (has_threshold && (spl_threshold <= 0.0 || spl_threshold > 200.0)) {
-      RCLCPP_WARN(logger_, "声纹参数 spl_alarm_threshold_db 必须大于 0 且不超过 200");
-      return false;
-    }
-    if (!has_lower && !has_upper && !has_threshold) return true;
+    if (!has_lower && !has_upper && !task_threshold) return true;
 
     if (!acoustic_set_parameters_client_ ||
         !acoustic_set_parameters_client_->wait_for_service(acoustic_timeout_)) {
@@ -212,7 +220,7 @@ class AcousticMonitor final : public IMonitor {
     add_bool("spl_alarm_enable", true);
     if (has_lower) add_double("freq_lower", freq_lower);
     if (has_upper) add_double("freq_upper", freq_upper);
-    if (has_threshold) add_double("spl_alarm_threshold_db", spl_threshold);
+    if (task_threshold) add_double("spl_alarm_threshold_db", *task_threshold);
 
     auto future = acoustic_set_parameters_client_->async_send_request(request);
     if (future.wait_for(acoustic_timeout_) != std::future_status::ready) {
@@ -234,7 +242,7 @@ class AcousticMonitor final : public IMonitor {
     RCLCPP_INFO(logger_, "声纹任务参数已应用: freq_lower=%s, freq_upper=%s, threshold=%s",
                 has_lower ? std::to_string(freq_lower).c_str() : "default",
                 has_upper ? std::to_string(freq_upper).c_str() : "default",
-                has_threshold ? std::to_string(spl_threshold).c_str() : "default");
+                task_threshold ? std::to_string(*task_threshold).c_str() : "default");
     return true;
   }
 
@@ -252,48 +260,130 @@ class AcousticMonitor final : public IMonitor {
 };
 
 using ThresholdRequest = rcl_interfaces::srv::SetParameters;
+using TaskParameters = std::map<std::string, std::string>;
+
+void add_threshold(ThresholdRequest::Request& request, const std::string& name,
+                   double low, double high, bool gas) {
+  if (!std::isfinite(low) || !std::isfinite(high) || low > high ||
+      (gas && (low < 0 || low == high))) {
+    throw std::invalid_argument("Invalid task threshold range: " + name);
+  }
+  auto& parameter = request.parameters.emplace_back();
+  parameter.name = name;
+  parameter.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY;
+  parameter.value.double_array_value = {low, high};
+}
+
+std::string gas_threshold_name(int station, const std::string& unit, const std::string& metric) {
+  if (station < 1 || station > 247 || unit.find_first_not_of(" \t\r\n") == std::string::npos ||
+      unit.find(':') != std::string::npos) {
+    throw std::invalid_argument("Gas threshold requires a valid sensor_id and unit");
+  }
+  if (metric != "co_concentration" && metric != "concentration") {
+    throw std::invalid_argument("Gas threshold metric must be concentration or co_concentration");
+  }
+  return std::to_string(station) + ":" + unit + ":" + metric;
+}
+
+void add_flat_gas_thresholds(ThresholdRequest::Request& request, const TaskParameters& parameters) {
+  std::map<int, TaskParameters> stations;
+  for (const auto& [key, value] : parameters) {
+    if (key.rfind("sensor_", 0) != 0) continue;
+    const auto separator = key.find('_', 7);
+    int station = 0;
+    const auto number_end = separator == std::string::npos ? key.size() : separator;
+    const auto result = std::from_chars(key.data() + 7, key.data() + number_end, station);
+    if (separator == std::string::npos || result.ec != std::errc{} ||
+        result.ptr != key.data() + number_end || station < 1 || station > 247 ||
+        key.substr(7, number_end - 7) != std::to_string(station)) {
+      throw std::invalid_argument("Invalid gas threshold field: " + key);
+    }
+    const auto field = key.substr(separator + 1);
+    if (field != "unit" && field != "low_alarm" && field != "high_alarm" && field != "metric") {
+      throw std::invalid_argument("Unknown gas threshold field: " + key);
+    }
+    stations[station].emplace(field, value);
+  }
+  for (const auto& [station, fields] : stations) {
+    const auto prefix = "sensor_" + std::to_string(station) + "_";
+    if (!fields.count("unit") || !fields.count("low_alarm") || !fields.count("high_alarm")) {
+      throw std::invalid_argument(prefix + " requires unit, low_alarm and high_alarm");
+    }
+    const auto name = gas_threshold_name(station, fields.at("unit"),
+                                        fields.count("metric") ? fields.at("metric") : "concentration");
+    add_threshold(request, name, threshold_number(fields.at("low_alarm"), prefix + "low_alarm"),
+                  threshold_number(fields.at("high_alarm"), prefix + "high_alarm"), true);
+  }
+}
+
+struct AtmosphericThresholdFields {
+  const char* metric;
+  const char* legacy_unit;
+  const char* min_key;
+  const char* max_key;
+};
+
+constexpr AtmosphericThresholdFields atmospheric_threshold_fields[] = {
+    {"temperature", "C", "temperature_min_c", "temperature_max_c"},
+    {"humidity", "%RH", "humidity_min_percent", "humidity_max_percent"},
+    {"pm1", "ug/m3", "pm1_min_ug_m3", "pm1_max_ug_m3"},
+    {"pm25", "ug/m3", "pm25_min_ug_m3", "pm25_max_ug_m3"},
+    {"pm10", "ug/m3", "pm10_min_ug_m3", "pm10_max_ug_m3"},
+    {"smoke", "ppm", "smoke_min_ppm", "smoke_max_ppm"},
+};
+
+void add_flat_atmospheric_thresholds(ThresholdRequest::Request& request, const TaskParameters& parameters) {
+  for (const auto& fields : atmospheric_threshold_fields) {
+    const auto low = parameters.find(fields.min_key);
+    const auto high = parameters.find(fields.max_key);
+    if (low == parameters.end() && high == parameters.end()) continue;
+    if (low == parameters.end() || high == parameters.end()) {
+      throw std::invalid_argument(std::string("Specify both ") + fields.min_key + " and " + fields.max_key);
+    }
+    add_threshold(request, fields.metric, threshold_number(low->second, fields.min_key),
+                  threshold_number(high->second, fields.max_key), false);
+  }
+}
 
 ThresholdRequest::Request::SharedPtr task_threshold_request(
-    const std::string& type, const std::map<std::string, std::string>& parameters) {
+    const std::string& type, const TaskParameters& parameters) {
+  auto request = std::make_shared<ThresholdRequest::Request>();
+  const bool gas = type == "gas_alarm";
+  if (gas) add_flat_gas_thresholds(*request, parameters);
+  else add_flat_atmospheric_thresholds(*request, parameters);
+
   const auto it = parameters.find("thresholds");
-  if (it == parameters.end()) return {};
+  if (it == parameters.end()) return request->parameters.empty() ? nullptr : request;
+  if (!request->parameters.empty()) {
+    throw std::invalid_argument("Specify flat threshold fields or thresholds, not both");
+  }
   const auto thresholds = YAML::Load(it->second);
   if (!thresholds.IsSequence() || thresholds.size() == 0) {
     throw std::invalid_argument("data.thresholds must be a nonempty list");
   }
-  auto request = std::make_shared<ThresholdRequest::Request>();
   std::set<std::string> keys;
-  const bool gas = type == "gas_alarm";
-  const std::map<std::string, std::string> atmospheric_units{
-      {"temperature", "C"}, {"humidity", "%RH"}, {"pm1", "ug/m3"},
-      {"pm25", "ug/m3"}, {"pm10", "ug/m3"}, {"smoke", "ppm"}};
   for (const auto& entry : thresholds) {
     const auto metric = entry["metric"].as<std::string>();
     const auto unit = entry["unit"].as<std::string>();
     const auto rule = entry["rule"];
     std::string key = metric;
+    std::string name = metric;
     if (gas) {
       const int station = entry["sensor_id"].as<int>();
-      if (metric != "co_concentration" && metric != "concentration") {
-        throw std::invalid_argument("Gas threshold metric must be concentration or co_concentration");
-      }
-      if (station < 1 || station > 247 || unit.empty()) {
-        throw std::invalid_argument("Gas threshold requires a valid sensor_id and unit");
-      }
       key = std::to_string(station);
-    } else if (atmospheric_units.count(metric) == 0 || atmospheric_units.at(metric) != unit) {
+      name = gas_threshold_name(station, unit, metric);
+    } else if (std::none_of(std::begin(atmospheric_threshold_fields), std::end(atmospheric_threshold_fields),
+                           [&](const auto& fields) {
+                             return metric == fields.metric && unit == fields.legacy_unit;
+                           })) {
       throw std::invalid_argument("Unknown atmospheric metric or unit: " + metric);
     }
     const double low = rule[gas ? "low_alarm" : "min"].as<double>();
     const double high = rule[gas ? "high_alarm" : "max"].as<double>();
-    if (!std::isfinite(low) || !std::isfinite(high) || low > high ||
-        (gas && (low < 0 || low == high)) || !keys.insert(key).second) {
-      throw std::invalid_argument("Invalid or duplicate task threshold: " + key);
+    if (!keys.insert(key).second) {
+      throw std::invalid_argument("Duplicate task threshold: " + key);
     }
-    auto& parameter = request->parameters.emplace_back();
-    parameter.name = gas ? key + ":" + unit + ":" + metric : key;
-    parameter.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY;
-    parameter.value.double_array_value = {low, high};
+    add_threshold(*request, name, low, high, gas);
   }
   return request;
 }
@@ -532,6 +622,7 @@ class SensorMonitorPlugin final : public ITaskPlugin {
       struct MonitorInterval {
         const TaskDef* task;
         size_t end;
+        bool has_thresholds;
       };
       std::vector<MonitorInterval> intervals;
       for (size_t index = 0; index < route.waypoints.size(); ++index) {
@@ -541,21 +632,21 @@ class SensorMonitorPlugin final : public ITaskPlugin {
               acoustic_task_threshold(task.parameters);
             } catch (const std::exception& error) {
               throw std::invalid_argument("Task " + std::to_string(task.task_id) +
-                                          " data.thresholds: " + error.what());
+                                          " acoustic thresholds: " + error.what());
             }
           }
           if (task.task_type == "gas_alarm" || task.task_type == "atmospheric_alarm") {
+            bool has_thresholds;
             try {
-              task_threshold_request(task.task_type, task.parameters);
+              has_thresholds = static_cast<bool>(task_threshold_request(task.task_type, task.parameters));
             } catch (const std::exception& error) {
               throw std::invalid_argument("Task " + std::to_string(task.task_id) +
-                                          " data.thresholds: " + error.what());
+                                          " sensor thresholds: " + error.what());
             }
             for (const auto& previous : intervals) {
               if (previous.task->task_type == task.task_type && index <= previous.end &&
                   (task.multi_waypoint || previous.task->multi_waypoint) &&
-                  (task.parameters.count("thresholds") ||
-                   previous.task->parameters.count("thresholds"))) {
+                  (has_thresholds || previous.has_thresholds)) {
                 throw std::invalid_argument("Overlapping tasks share task thresholds: " +
                     std::to_string(previous.task->task_id) + ", " + std::to_string(task.task_id));
               }
@@ -567,7 +658,7 @@ class SensorMonitorPlugin final : public ITaskPlugin {
               end = target == route.waypoints.end() ? route.waypoints.size() - 1 :
                   static_cast<size_t>(target - route.waypoints.begin());
             }
-            intervals.push_back({&task, end});
+            intervals.push_back({&task, end, has_thresholds});
           }
           if (task.task_capabilities().uses_standard_alarm_events) {
             RCLCPP_INFO(rclcpp::get_logger("RouteManager"),

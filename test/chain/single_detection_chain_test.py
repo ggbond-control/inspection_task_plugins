@@ -21,7 +21,7 @@ from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import Odometry
-from rcl_interfaces.msg import SetParametersResult, ParameterValue
+from rcl_interfaces.msg import SetParametersResult, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters, GetParameters
 from std_msgs.msg import Empty
 from std_srvs.srv import Trigger
@@ -94,6 +94,8 @@ class SingleDetectionChain(unittest.TestCase):
             lambda request, response: _accept_navigation_policy(request, response))
         self.nav, self.gimbal, self.plays, self.snapshots = [], [], [], []
         self.starts, self.stops = 0, 0
+        threshold_requests = []
+        active_acoustic_threshold = None
         self.sensor_mode = 'alarm'
         self.smoke_duration = 2
         self.smoke_running = False
@@ -133,6 +135,26 @@ class SingleDetectionChain(unittest.TestCase):
             response.results = [SetParametersResult(successful=True)] * len(request.parameters)
             return response
 
+        def task_thresholds(source):
+            def apply(request, response):
+                nonlocal active_acoustic_threshold
+                fields = {
+                    p.name: (p.value.double_value if p.value.type == ParameterType.PARAMETER_DOUBLE
+                             else p.value.bool_value if p.value.type == ParameterType.PARAMETER_BOOL
+                             else list(p.value.double_array_value))
+                    for p in request.parameters
+                }
+                threshold_requests.append((source, fields))
+                if source == 'acoustic':
+                    active_acoustic_threshold = fields['spl_alarm_threshold_db']
+                return parameters(request, response)
+            return apply
+
+        def acoustic_stop(request, response):
+            nonlocal active_acoustic_threshold
+            active_acoustic_threshold = None
+            return ok(request, response)
+
         def start(request, response):
             self.starts += 1
             self.trace.append('start')
@@ -158,6 +180,14 @@ class SingleDetectionChain(unittest.TestCase):
             odom.pose.pose.orientation.w = 1.
             odom.pose.pose.position.x = self.x
             self.odom.publish(odom)
+            self.gas_sensor.publish(DiagnosticStatus(values=[
+                KeyValue(key='concentration', value='2.5'),
+            ]))
+            if active_acoustic_threshold is not None:
+                self.acoustic_sensor.publish(DiagnosticStatus(values=[
+                    KeyValue(key='source_spl_max_db', value='42'),
+                    KeyValue(key='spl_alarm_threshold_db', value=str(active_acoustic_threshold)),
+                ]))
             if self.sensor_mode == 'silent':
                 return
             alarm = self.sensor_mode == 'alarm'
@@ -205,15 +235,23 @@ class SingleDetectionChain(unittest.TestCase):
         self.node.create_service(Trigger, '/monitor/atmospheric/start', start)
         self.node.create_service(Trigger, '/monitor/atmospheric/stop', stop,
                                  callback_group=ReentrantCallbackGroup())
+        self.node.create_service(Trigger, '/monitor/acoustic/start', start)
+        self.node.create_service(Trigger, '/monitor/acoustic/stop', acoustic_stop)
+        self.node.create_service(Trigger, '/monitor/gas/start', start)
+        for source in ('gas', 'atmospheric', 'acoustic'):
+            self.node.create_service(SetParameters, f'/monitor/{source}/set_task_thresholds',
+                                     task_thresholds(source))
         self.node.create_service(Trigger, '/monitor/smoke/start', smoke_start)
         self.node.create_service(Trigger, '/monitor/smoke/stop', smoke_stop,
                                  callback_group=ReentrantCallbackGroup())
         self.node.create_service(GetParameters, '/hik_smoke_alarm_node/get_parameters', smoke_parameters)
-        for source in ('gas', 'thermal_camera', 'ultrahigh', 'acoustic'):
+        for source in ('gas', 'thermal_camera', 'ultrahigh'):
             self.node.create_service(Trigger, f'/monitor/{source}/stop', ok)
         self.odom = self.node.create_publisher(Odometry, '/odometry_multi_maps', 10)
         self.sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/atmospheric/status', 10)
+        self.gas_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/gas/status', 10)
         self.smoke_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/smoke/status', 10)
+        self.acoustic_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/acoustic/status', 10)
         self.audio_done = self.node.create_publisher(Empty, '/alarm_aggregator/playback_completed', 10)
         self.node.create_timer(.05, publish)
         self.node.create_subscription(PlatformEvent, '/platform/action_events', events.append, 100)
@@ -278,6 +316,30 @@ class SingleDetectionChain(unittest.TestCase):
                     self.assertEqual(json.loads(fields['algorithm_result']),
                                      {'detail': [], 'imageUrl': '', 'existException': 0})
                     self.assertEqual(json.loads(fields['media_urls']), ['/tmp/mock_alarm.jpg'])
+
+                    self.start(directory, data={'temperature_min_c': 5.0, 'temperature_max_c': 35.0,
+                                                'smoke_min_ppm': 0.0, 'smoke_max_ppm': 10000.0})
+                    self.completed()
+                    self.assertEqual(threshold_requests[-1],
+                                     ('atmospheric', {'temperature': [5.0, 35.0], 'smoke': [0.0, 10000.0]}))
+
+                    self.start(directory, type='gas_alarm', data={
+                        'sensor_1_unit': 'ppm', 'sensor_1_low_alarm': 10.0, 'sensor_1_high_alarm': 20.0,
+                    })
+                    self.completed()
+                    self.assertEqual(threshold_requests[-1], ('gas', {'1:ppm:concentration': [10.0, 20.0]}))
+                    self.assertTrue(any(e.identifier == 'gas_alarm.complete' for e in events))
+
+                    self.start(directory, type='acoustic_alarm', data={
+                        'freq_lower': 1000.0, 'freq_upper': 8000.0, 'spl_alarm_threshold_db': 80.0,
+                    })
+                    self.completed()
+                    self.assertEqual(threshold_requests[-1], ('acoustic', {
+                        'freq_lower': 1000.0, 'freq_upper': 8000.0, 'spl_alarm_threshold_db': 80.0,
+                        'spl_alarm_enable': True,
+                    }))
+                    self.assertIsNone(active_acoustic_threshold)
+                    self.assertTrue(any(e.identifier == 'acoustic_alarm.complete' for e in events))
 
                     # No valid readings, output timeout and stop failure use default skip.
                     for mode in ('silent', 'communication_error'):
