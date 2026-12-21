@@ -38,5 +38,64 @@ TEST(PlatformEventAdapterTest, ReportsCrossWaypointSmokeFailureWithTaskAndWaypoi
   EXPECT_EQ(warnings, 1u);
 }
 
+TEST(PlatformEventAdapterTest, ExternalIdentityUsesEventWaypointAndLeavesExecutionIdUntouched) {
+  PlatformEventAdapter adapter;
+  PlatformSinkContext context;
+  context.odometry_pose = [] { return std::optional<OutputOdometryPose>{}; };
+  context.navigation_pose = [] { return std::optional<geometry_msgs::msg::Pose>{}; };
+  context.waypoint = [](uint32_t id) -> std::optional<WaypointDef> {
+    if (id != 7) return std::nullopt;
+    WaypointDef waypoint;
+    waypoint.waypoint_id = id;
+    waypoint.waypoint_uid = "point_1792028217428_z8ge5crv7";
+    waypoint.waypoint_name = "设备巡检点";
+    return waypoint;
+  };
+  std::map<std::string, std::string> fields;
+  adapter.initialize(context, [&](const auto&, const auto&, const auto&, const OutputFields& output) {
+    fields.clear();
+    for (const auto& field : output) ASSERT_TRUE(fields.emplace(field.identifier, field.value).second);
+  });
+  Event event{};
+  event.waypoint_id = 7;
+  adapter.publish_navigation_start(event);
+  EXPECT_EQ(fields.at("waypoint_id"), "7");
+  EXPECT_EQ(fields.at("waypoint_uid"), "point_1792028217428_z8ge5crv7");
+  EXPECT_EQ(fields.at("name"), "设备巡检点");
+  adapter.publish_error_event(event, "move.error", "导航失败", "failed");
+  EXPECT_EQ(fields.at("waypoint_uid"), "point_1792028217428_z8ge5crv7");
+  EXPECT_EQ(fields.at("waypoint_id"), "7");
+  // A point-specific action can omit waypoint_id in its event fields.
+  adapter.publish_action_event(event, "wait.complete", "等待完成", "info", {});
+  EXPECT_EQ(fields.at("waypoint_uid"), "point_1792028217428_z8ge5crv7");
+  event.waypoint_id = 8;  // Temporary point or an older route has no business metadata.
+  adapter.publish_navigation_start(event);
+  EXPECT_EQ(fields.at("waypoint_id"), "8");
+  EXPECT_EQ(fields.at("waypoint_uid"), "");
+  EXPECT_EQ(fields.count("name"), 0u);
+}
+
+TEST(PlatformEventAdapterTest, EmptyMetadataPreservesSingleRobotEventFields) {
+  PlatformEventAdapter adapter;
+  PlatformSinkContext context;
+  context.odometry_pose = [] { return std::optional<OutputOdometryPose>{}; };
+  context.navigation_pose = [] { return std::optional<geometry_msgs::msg::Pose>{}; };
+  context.waypoint = [](uint32_t id) -> std::optional<WaypointDef> {
+    WaypointDef waypoint;
+    waypoint.waypoint_id = id;
+    return waypoint;
+  };
+  std::map<std::string, std::string> fields;
+  adapter.initialize(context, [&](const auto&, const auto&, const auto&, const OutputFields& output) {
+    for (const auto& field : output) fields.emplace(field.identifier, field.value);
+  });
+  Event event{};
+  event.waypoint_id = 1;
+  adapter.publish_navigation_start(event);
+  EXPECT_EQ(fields.at("waypoint_id"), "1");
+  EXPECT_EQ(fields.at("waypoint_uid"), "");
+  EXPECT_EQ(fields.count("name"), 0u);
+}
+
 }  // namespace
 }  // namespace inspection_task_hub

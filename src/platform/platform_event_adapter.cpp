@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <string_view>
 #include <iomanip>
 #include <sstream>
+#include <utility>
 
 namespace {
 
@@ -150,15 +152,47 @@ std::vector<PlatformActionEventPublisher::Field> PlatformEventAdapter::with_plat
   return enriched;
 }
 
+std::vector<PlatformActionEventPublisher::Field> PlatformEventAdapter::with_waypoint_identity(
+    const std::vector<PlatformActionEventPublisher::Field>& output_data, uint32_t waypoint_id) const {
+  auto enriched = output_data;
+  if (waypoint_id == 0) {
+    for (const auto& field : output_data) {
+      if (field.identifier != "waypoint_id") continue;
+      const auto parsed = std::from_chars(
+          field.value.data(), field.value.data() + field.value.size(), waypoint_id);
+      if (parsed.ec != std::errc{} || parsed.ptr != field.value.data() + field.value.size()) waypoint_id = 0;
+      break;
+    }
+  }
+  if (waypoint_id != 0 && context_.waypoint) {
+    if (const auto waypoint = context_.waypoint(waypoint_id)) {
+      for (const auto& item : {std::pair{"waypoint_uid", waypoint->waypoint_uid},
+                               std::pair{"name", waypoint->waypoint_name}}) {
+        if (!item.second.empty() && !platform_output_has_field(enriched, item.first)) {
+          enriched.push_back(PlatformActionEventPublisher::field(
+              item.first, std::string_view(item.first) == "waypoint_uid" ? "业务航点ID" : "航点名称",
+              "text", item.second));
+        }
+      }
+    }
+  }
+  if ((waypoint_id != 0 || platform_output_has_field(enriched, "waypoint_id")) &&
+      !platform_output_has_field(enriched, "waypoint_uid")) {
+    enriched.push_back(PlatformActionEventPublisher::field("waypoint_uid", "业务航点ID", "text", ""));
+  }
+  return enriched;
+}
+
 void PlatformEventAdapter::publish_action_event(
     const std::string& tid,
     const std::string& identifier,
     const std::string& name,
     const std::string& type,
     const std::vector<PlatformActionEventPublisher::Field>& output_data) {
-  if (report_) report_(identifier, name, type, output_data);
+  const auto enriched = with_waypoint_identity(output_data);
+  if (report_) report_(identifier, name, type, enriched);
   if (platform_action_event_publisher_) {
-    auto correlated_data = output_data;
+    auto correlated_data = enriched;
     if (!platform_output_has_field(correlated_data, "route_name")) {
       correlated_data.push_back(PlatformActionEventPublisher::field(
           "route_name", "路线名称", "text", context_.route_name()));
@@ -183,7 +217,7 @@ void PlatformEventAdapter::publish_action_event(
     const std::vector<PlatformActionEventPublisher::Field>& output_data) {
   publish_action_event(
       tid_for_platform_event(event), identifier, name, type,
-      with_platform_frame_id(output_data));
+      with_waypoint_identity(with_platform_frame_id(output_data), event.waypoint_id));
 }
 
 void PlatformEventAdapter::publish_error_event(const Event& event,
@@ -408,7 +442,7 @@ void PlatformEventAdapter::publish_algorithm_result(const Event& event, bool str
       "media_urls", "检测图片地址列表", "json", media_urls));
   fields.push_back(PlatformActionEventPublisher::field(
       "algorithm_result", "算法检测结果", "json", event.algorithm_data_json));
-  auto platform_fields = with_platform_frame_id(fields);
+  auto platform_fields = with_waypoint_identity(with_platform_frame_id(fields), event.waypoint_id);
   // The platform bridge uploads this file to the task's photo storage. The NX
   // URL remains in the original result/report, never a platform display URL.
   platform_fields.push_back(PlatformActionEventPublisher::field(

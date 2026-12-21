@@ -7,8 +7,9 @@ TEST(TrafficGate, CapabilitiesDescribeOwnershipWithoutProtocolNegotiation)
 {
     TrafficGate a, b;
     const auto value = a.capabilities();
-    EXPECT_EQ(value.size(), 2u);
+    EXPECT_EQ(value.size(), 3u);
     EXPECT_TRUE(value["owned_pause"].get<bool>());
+    EXPECT_TRUE(value["runtime_insertion"].get<bool>());
     EXPECT_EQ(value, a.capabilities());
     EXPECT_NE(value["instance_id"], b.capabilities()["instance_id"]);
 }

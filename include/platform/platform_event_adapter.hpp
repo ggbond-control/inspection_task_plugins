@@ -77,6 +77,9 @@ class PlatformEventAdapter {
       const std::string& identifier);
   std::vector<PlatformActionEventPublisher::Field> with_platform_frame_id(
       const std::vector<PlatformActionEventPublisher::Field>& output_data) const;
+  std::vector<PlatformActionEventPublisher::Field> with_waypoint_identity(
+      const std::vector<PlatformActionEventPublisher::Field>& output_data,
+      uint32_t waypoint_id = 0) const;
 
   PlatformSinkContext context_;
   ReportOutput report_;
