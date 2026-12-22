@@ -34,6 +34,7 @@ add_library(inspection_task_plugins SHARED
   src/executors/obstacle_snapshot.cpp
   src/executors/light_controller.cpp
   src/monitoring/diagnostic_sensor_plugin.cpp
+  src/monitoring/sensor_detect_plugin.cpp
   src/monitoring/sensor_properties.cpp
   src/monitoring/sensor_properties_plugin.cpp
   src/executors/media_tasks_plugin.cpp

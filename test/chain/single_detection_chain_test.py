@@ -16,6 +16,7 @@ os.environ['RMW_IMPLEMENTATION'] = 'rmw_fastrtps_cpp'
 import rclpy
 from rclpy.action import ActionServer
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.qos import qos_profile_sensor_data
 from rclpy.task import Future
 from control_msgs.action import FollowJointTrajectory
 from diagnostic_msgs.msg import DiagnosticStatus, KeyValue
@@ -26,7 +27,7 @@ from rcl_interfaces.srv import SetParameters, GetParameters
 from std_msgs.msg import Empty
 from std_srvs.srv import Trigger
 from inspection_interfaces.action import CaptureMedia
-from inspection_interfaces.msg import PlatformEvent
+from inspection_interfaces.msg import PlatformEvent, SensorMeasurement, SensorSample
 from inspection_interfaces.srv import GetStatus, StartRoute, ValidateRouteWaypoints
 
 
@@ -190,6 +191,10 @@ class SingleDetectionChain(unittest.TestCase):
                 ]))
             if self.sensor_mode == 'silent':
                 return
+            self.atmospheric_samples.publish(SensorSample(
+                stamp=self.node.get_clock().now().to_msg(), sensor_id='atmospheric',
+                measurements=[SensorMeasurement(metric='temperature', unit='C',
+                                                value=22.0, valid=self.sensor_mode != 'communication_error')]))
             alarm = self.sensor_mode == 'alarm'
             valid = self.sensor_mode != 'communication_error'
             status = DiagnosticStatus(name='atmospheric_mock', level=bytes([2 if alarm or not valid else 0]),
@@ -249,6 +254,8 @@ class SingleDetectionChain(unittest.TestCase):
             self.node.create_service(Trigger, f'/monitor/{source}/stop', ok)
         self.odom = self.node.create_publisher(Odometry, '/odometry_multi_maps', 10)
         self.sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/atmospheric/status', 10)
+        self.atmospheric_samples = self.node.create_publisher(
+            SensorSample, '/monitor/atmospheric/samples', qos_profile_sensor_data)
         self.gas_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/gas/status', 10)
         self.smoke_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/smoke/status', 10)
         self.acoustic_sensor = self.node.create_publisher(DiagnosticStatus, '/monitor/acoustic/status', 10)
@@ -329,6 +336,13 @@ class SingleDetectionChain(unittest.TestCase):
                     self.completed()
                     self.assertEqual(threshold_requests[-1], ('gas', {'1:ppm:concentration': [10.0, 20.0]}))
                     self.assertTrue(any(e.identifier == 'gas_alarm.complete' for e in events))
+
+                    self.start(directory, type='sensor_detect', trigger_timeout_seconds=2, data={
+                        'sensor_id': 'atmospheric',
+                        'thresholds': [{'metric': 'temperature', 'unit': 'C', 'max': 25.0}],
+                    })
+                    self.completed()
+                    self.assertTrue(any(e.identifier == 'sensor_detect.complete' for e in events))
 
                     self.start(directory, type='acoustic_alarm', data={
                         'freq_lower': 1000.0, 'freq_upper': 8000.0, 'spl_alarm_threshold_db': 80.0,
