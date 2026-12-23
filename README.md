@@ -16,7 +16,7 @@
 | --- | --- |
 | `TriggerTask` | 站立（`stand`）、趴下（`lie`）等标准触发动作 |
 | `MotionCommand` | 路线模式、限速（`set_speed_limit`）、步态（`set_gait`）控制 |
-| `TrafficControl` | 共享通道的路线暂停、停车确认和观察者看门狗。默认启用，设定启动参数 `traffic_control_enabled:=false` 可关闭。 |
+| `TrafficControl` | 窄路有主暂停、停车确认、运行时插点、traffic_wait 授权及完成前出区检查。默认启用，设定启动参数 `traffic_control_enabled:=false` 可关闭。 |
 | `GimbalTask` | 云台轨迹控制、相机参数设置及双坐标/手动对焦标定（默认标定文件 `config/device_calibration/d1m.yaml`） |
 | `MediaTasks` | 抓拍录像（`capture`）、算法会话启停与告警抓拍 |
 | `LiveStreamPolicy` | 在航点设置外部视频推流策略（`set_live_stream_policy`） |
@@ -43,6 +43,12 @@
 | `PlatformEvents` | 发布 `/platform/action_events` 标准动作与告警事件 |
 | `InspectionReport` | 生成本地巡检报告与媒体事件归档（支持 `scripts/fetch_inspection_reports.py` 拉取与生成 PDF） |
 | `EnergyUsage` | 记录路线与导航段能耗统计（JSONL）及运行中 checkpoint |
+
+## 平台事件中的航点身份
+
+平台输出插件统一从事件对应的航点读取可选 `waypoint_uid`、`name`。原有 `waypoint_id` 保留数字执行编号，导航开始／完成／失败、动作、告警、暂停／取消和相关异常事件额外携带 `waypoint_uid`；未配置、编号为0或临时点时为空字符串，不根据名称或当前目标猜测历史事件的归属。非空名称作为字段 `name` 输出，MQTT中位于 data.name，消息外层 name 仍是事件名称。
+
+普通算法结果走独立发布分支，也使用同一身份补充逻辑；报告事件保留同样的航点元数据。Bridge将 EventField 原样转换，task.status 从 RouteStatus.current_waypoint_uid 取得对应标识，媒体上传失败保留原事件UID。底座只增加航点可选元数据的解析／保存及状态字段，调度仍使用原数字编号。
 
 ## 目录约定
 
