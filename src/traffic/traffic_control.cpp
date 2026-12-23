@@ -9,6 +9,7 @@
 #include <std_srvs/srv/trigger.hpp>
 
 #include "plugins/task_plugin.hpp"
+#include "traffic/region_observer.hpp"
 #include "traffic/traffic_gate.hpp"
 
 namespace inspection_task_hub {
@@ -55,6 +56,15 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
   rclcpp::Node* node_ = nullptr;
   TaskPluginContext::ControlPlaneHooks hooks_;
   TrafficGate traffic_gate_;
+  RegionObserver regions_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr navigation_health_;
+  rclcpp::TimerBase::SharedPtr map_timer_;
+  std::chrono::steady_clock::time_point health_received_{};
+  bool health_pending_ = false, navigation_active_ = false;
+  uint64_t health_generation_ = 0;
+  std::chrono::steady_clock::time_point health_requested_{};
+  std::string configured_map_;
+  void refresh_map();
   TaskPluginContext::TaskResult task_result_;
   std::mutex wait_mutex_;
   std::optional<Event> wait_event_;
@@ -88,6 +98,16 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
         hooks_.set_route_completion_guard(
             [this]() { return !traffic_gate_.enabled() || traffic_gate_.completion_authorized.load(); });
         const auto group = ctx.reentrant_callback_group();
+        configured_map_ =
+            node_->declare_parameter<std::string>("traffic_map_package", "");
+        navigation_health_ = node_->create_client<std_srvs::srv::Trigger>(
+            "/navigation_supervisor/health", rclcpp::ServicesQoS(), group);
+        map_timer_ =
+            node_->create_wall_timer(1s, [this]() { refresh_map(); }, group);
+        if (!configured_map_.empty()) {
+          regions_.configure(configured_map_);
+          navigation_active_ = true;
+        }
         ctx.register_route_config(kField, {
             [](const YAML::Node& value, RouteDef& route) {
                 if (value.IsDefined()) route.plugin_config[kField] = value;
@@ -149,6 +169,57 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
         traffic_state_pub_ = node_->create_publisher<std_msgs::msg::String>("/task_hub/traffic/state", 10);
         traffic_state_timer_ = node_->create_wall_timer(100ms, [this]()
                                                  { publish_traffic_state(); }, group);
+    }
+
+    void TrafficControlPlugin::refresh_map() {
+      auto lock = hooks_.try_lock();
+      if (!lock.owns_lock()) return;
+      if (!configured_map_.empty()) {
+        try {
+          regions_.configure(configured_map_);
+          navigation_active_ = true;
+        } catch (const std::exception& error) {
+          navigation_active_ = false;
+          regions_.invalidate();
+          RCLCPP_WARN(node_->get_logger(), "区域标注不可用：%s", error.what());
+        }
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (health_pending_ && now - health_requested_ > 2s) {
+        navigation_health_->prune_pending_requests();
+        ++health_generation_;
+        health_pending_ = false;
+      }
+      if (health_pending_ || !navigation_health_->service_is_ready()) return;
+      health_pending_ = true;
+      health_requested_ = now;
+      const auto generation = ++health_generation_;
+      navigation_health_->async_send_request(
+          std::make_shared<std_srvs::srv::Trigger::Request>(),
+          [this, generation](
+              rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
+            auto lock = hooks_.lock();
+            if (generation != health_generation_) return;
+            health_pending_ = false;
+            try {
+              const auto response = future.get();
+              const auto value = nlohmann::json::parse(response->message);
+              const auto modules = value.at("modules");
+              navigation_active_ =
+                  response->success && !value.at("transitioning").get<bool>() &&
+                  std::find(modules.begin(), modules.end(), "slam") !=
+                      modules.end();
+              regions_.configure(value.at("map_package").get<std::string>());
+              health_received_ = std::chrono::steady_clock::now();
+              if (!navigation_active_) regions_.invalidate();
+            } catch (const std::exception& error) {
+              navigation_active_ = false;
+              regions_.invalidate();
+              RCLCPP_WARN(node_->get_logger(), "区域监测等待地图：%s",
+                          error.what());
+            }
+          });
     }
 
     bool TrafficControlPlugin::pause_traffic_route()
@@ -369,28 +440,30 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
     void TrafficControlPlugin::publish_traffic_state()
     {
         auto command_lock = hooks_.try_lock();
-        if (!command_lock.owns_lock() || !traffic_gate_.enabled())
-            return;
+        if (!command_lock.owns_lock()) return;
         const auto route_state = hooks_.route_state();
         const bool active = route_state == RouteStateEnum::RUNNING || route_state == RouteStateEnum::PAUSED;
         const auto before = hooks_.owner_pause_state();
         const bool pending_traffic_stop = route_state == RouteStateEnum::PAUSED &&
                                           before["owner"] == traffic_gate_.context["owner"] && !traffic_gate_.pause_confirmed;
-        if (active && std::chrono::steady_clock::now() >= traffic_gate_.deadline &&
-            (route_state == RouteStateEnum::RUNNING || pending_traffic_stop))
-        {
-            // The timer only schedules work; ROS threads remain available for
-            // cancellation results and dev's status/localization callbacks.
-            hooks_.submit([this]()
-                                         {
+        if (traffic_gate_.enabled() && active &&
+            std::chrono::steady_clock::now() >= traffic_gate_.deadline &&
+            (route_state == RouteStateEnum::RUNNING || pending_traffic_stop)) {
+          // The timer only schedules work; ROS threads remain available for
+          // cancellation results and dev's status/localization callbacks.
+          hooks_.submit(
+              [this]() {
                 auto lock = hooks_.lock();
                 if (!traffic_gate_.enabled() || hooks_.route_cancel_requested() ||
-                    std::chrono::steady_clock::now() < traffic_gate_.deadline) return;
+                    std::chrono::steady_clock::now() < traffic_gate_.deadline)
+                  return;
                 const auto state = hooks_.route_state();
-                if (state != RouteStateEnum::RUNNING && state != RouteStateEnum::PAUSED) return;
+                if (state != RouteStateEnum::RUNNING && state != RouteStateEnum::PAUSED)
+                  return;
                 RCLCPP_WARN(node_->get_logger(), "交通观察者失联，复用路线暂停并确认导航停止");
                 (void)pause_traffic_route();
-                traffic_gate_.deadline = std::chrono::steady_clock::now() + 2s; });
+                traffic_gate_.deadline = std::chrono::steady_clock::now() + 2s;
+              });
         }
         auto value = hooks_.owner_pause_state();
         value["instance_id"] = traffic_gate_.instance_id();
@@ -399,14 +472,23 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
         value["stamp_ns"] = node_->now().nanoseconds();
         value["pause_confirmed"] = traffic_gate_.pause_confirmed && value["route_state"] == static_cast<int>(RouteStateEnum::PAUSED);
         value["completion_authorized"] = traffic_gate_.completion_authorized.load();
-        const auto navigation = nlohmann::json::parse(hooks_.navigation_results_json());
-        value["reached_waypoint_ids"] = navigation.at("reached_waypoint_ids");
+        const auto navigation_json = hooks_.navigation_results_json();
+        value["reached_waypoint_ids"] =
+            navigation_json.empty()
+                ? nlohmann::json::array()
+                : nlohmann::json::parse(navigation_json)
+                      .value("reached_waypoint_ids", nlohmann::json::array());
         {
           std::lock_guard<std::mutex> lock(wait_mutex_);
           value["waiting_task_id"] = wait_event_ ? wait_event_->task_id : 0;
         }
         value["alarm_active"] = hooks_.alarm_active();
         value["navigation_stopped"] = hooks_.navigation_stopped();
+        const auto now = std::chrono::steady_clock::now();
+        bool region_pose_valid = false;
+        const bool map_available =
+            navigation_active_ &&
+            (!configured_map_.empty() || now - health_received_ <= 3s);
         if (const auto observation = hooks_.odometry_observation())
         {
             const auto received = observation->received_at;
@@ -417,12 +499,19 @@ class TrafficControlPlugin : public ITaskPlugin, public ITaskExecutor {
             if (std::chrono::steady_clock::now() - received <= 500ms &&
                 !pose.header.frame_id.empty() && std::isfinite(point.x) && std::isfinite(point.y))
             {
+              if (map_available) {
+                regions_.observe(pose.header.frame_id, point.x, point.y,
+                                 received);
+                region_pose_valid = true;
+              }
               value["pose"] = {{"map_id", pose.header.frame_id},
                                {"stamp_ns", stamp},
                                {"sequence", stamp},
                                {"position", {point.x, point.y, std::isfinite(point.z) ? point.z : 0.0}}};
             }
         }
+        if (!region_pose_valid) regions_.invalidate();
+        value["observation"] = regions_.snapshot(region_pose_valid);
         std_msgs::msg::String message;
         message.data = value.dump();
         traffic_state_pub_->publish(message);

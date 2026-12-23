@@ -1,10 +1,12 @@
 # 可选窄路交通控制
 
-## 分层及兼容
+## 职责与启用
 
-PC `map_studio` 离线生成地图包顶层 `map_regions.json` 的 `corridors` 图层；用户手动复制到开发板。设备 Agent 加载 `coordination_robot_traffic` 识别区域，Server 的 `coordination_server_traffic` 排队并持久化占用。TaskHub 通过 `inspection_task_plugins/TrafficControl` 插件提供已有暂停／恢复机制的有主控制入口，以及自身执行状态和已有里程计的副本；不读取地图包或 map_regions.json，不直接参与几何判断。
+TaskHub的TrafficControl插件独立读取当前导航地图包的map_regions.json和定位信息，确认实际区域占用；Agent转发确认结果并执行等待插点，Server维护独占许可、队列和共享车位。Agent和Server不再根据实测坐标重复判断进出。
 
-没有地图包、没有标注或合法空通道列表时，Agent 不查询交通能力，不标记路线；TaskHub 不发布交通状态，不等待交通控制。原 `/start_route`、`/cancel_route`、`/pause_route`、`/resume_route` 及普通 YAML 的行为保留。无需修改 Bringup、导航源码、参数、Action 或话题映射。交通功能只对带 `route.traffic_control` 的协同路线启用。
+插件默认启用，导航定位可用时持续观测，与是否存在任务路线无关。无标注或合法空窄路列表时，区域集合为空；普通路线无需交通标记、不等待交通授权。原四个路线服务及单机导航执行行为保持。
+
+插件每秒异步复用 `/navigation_supervisor/health` 查询，响应map_package提供当前导航地图包；navigation模块不可用、地图错误或定位过期时只报告观测无效。文件更新后重新加载并重新确认。测试／离线运行可显式设置 `traffic_map_package` 参数，此时调用方负责提供正确地图包。
 
 ## ROS 原生入口
 
@@ -12,9 +14,9 @@ PC `map_studio` 离线生成地图包顶层 `map_regions.json` 的 `corridors` �
 
 | 接口 | 标准类型 | 用途 |
 | --- | --- | --- |
-| `/task_hub/traffic/capabilities` | `std_srvs/srv/Trigger` | 返回 owned_pause=true、runtime_insertion=true 及本次启动唯一的 instance_id |
+| `/task_hub/traffic/capabilities` | `std_srvs/srv/Trigger` | 返回 owned_pause=true、runtime_insertion=true、region_observation=true 及本次启动唯一的 instance_id |
 | `/task_hub/traffic/control` | `rcl_interfaces/srv/SetParametersAtomically` | 原子提交有主暂停、恢复、插点、授权等待和完成确认 |
-| `/task_hub/traffic/state` | `std_msgs/msg/String` | 带身份的一致状态 JSON，仅受控路线以 10Hz 发布 |
+| `/task_hub/traffic/state` | `std_msgs/msg/String` | 区域观测及路线状态JSON，空闲和执行期间均以10Hz发布 |
 
 本功能只维护当前接口，不携带固定协议版本号，也不做版本协商。`revision` 表示任务计划修订，`sequence`、`command_sequence` 和 `pause_generation` 用于消息排序及隔离迟到控制；这些字段用于执行一致性校验。
 
@@ -39,9 +41,18 @@ PC `map_studio` 离线生成地图包顶层 `map_regions.json` 的 `corridors` �
 
 交通控制和观察者失联后的暂停，共用原路线服务的控制工作线程，保留优先取消；ROS回调不等待导航停止。其他控制正在执行时，立即返回 `Task control busy; retry later`，Agent稍后重试，持续忙碌超过本地重试期限则报交通失败，不据此放行运动；原有许可及位姿失鲜保护继续生效。
 
-`pause` 复用路线暂停、处理线程停止及现有 Action 取消确认，未确认停止不能申请通道。`resume` 仅能恢复相同 owner 和世代的交通暂停，重新执行原目标；不清除报警或人工暂停。`release` 仅解除本控制器的暂停所有权，保持暂停。`keepalive` 维持观察者存活；受控路线首次 3s、后续 2s 无有效控制时 TaskHub 暂停并确认导航停止。重复旧命令不延长存活期限。
+`pause` 复用路线暂停、处理线程停止及现有 Action 取消确认。`resume` 仅能恢复相同 owner 和世代的交通暂停，重新执行原目标；不清除报警或人工暂停。`release` 仅解除本控制器的暂停所有权，保持暂停。`keepalive` 维持观察者存活；受控路线首次 3s、后续 2s 无有效控制时 TaskHub 暂停并确认导航停止。重复旧命令不延长存活期限。
 
 状态包含 instance_id、context、execution_id、route_name、sequence、stamp_ns，以及数字 route_state／waypoint_state、owner、pause_generation、other_pause、pause_confirmed、navigation_stopped、alarm_active。新鲜里程计可用时提供 pose={map_id,position:[x,y,z],sequence,stamp_ns}；不提供新鲜位姿时设备不得申请通行。pose 使用已有 `/odometry_multi_maps` 的地图坐标，不推测地图变换。交通 pose 的 sequence／stamp_ns 来自 TaskHub 本机单调接收时刻，用于去重及同源采样间隔；不能将其与其他机器的绝对时间比较。
+
+区域观测位于observation，核心字段示例（完整ROS消息另含config）：
+
+```json
+{"map_package":"/maps/site","generation":1,"valid":true,
+ "regions":{"corridors_1":false}}
+```
+
+config为插件读取的地图／窄路投影；Agent规范化并计算配置摘要，转发时省略config。generation在地图包或标注变更时递增。pose.sequence来自本机单调接收时刻；状态sequence只用于消息排序，不能将定时器重复发布当成新定位。有效性要求地图、定位和各区确认结果均可用。路线未启动时execution_id为空，区域监测仍可使用。
 
 状态另含 `target`（内部 id、map_id、XYZ position、temporary）、`route_tail`、`waiting_task_id`、`reached_waypoint_ids` 和 `completion_authorized`。等待授权动作保持 RUNNING，waiting_task_id 指示当前阻塞动作；普通 resume 不会完成它。
 
@@ -76,7 +87,11 @@ route:
 
 Agent 使用现有 execution_status／mission_control 通道传输 traffic_request／traffic_status；平台任务事件外层不变。请求绑定轮次、revision、reset、Agent会话、TaskHub实例、执行实例、标注摘要和 exchange_id。空闲且已预留出区车位时直接通行；有冲突时由 TaskHub 只插入等待车位，在车位到达并上报 ready 后等待 FIFO 授权。有效回包只短期允许恢复，不使物理占用到期。
 
-Server 以新鲜连续位姿判断中心穿过有限入口和出口，正常过口后还须收到当前 TaskHub 执行实例的预留车位到达证明才释放。边界停留不释放；侧边越界、跳变、失鲜、重启和通道内取消／结束保留 UNKNOWN。Server 按本机单调接收时间判鲜、按同源采样间隔核对过口，无需跨设备绝对时钟同步；专用流负责过口证据，心跳用于区域在场跟踪。入口和出口须位于开阔区域；approach_distance_m 未提供时默认 2m（显式配置允许 0m 及任意有限非负值），现场必须按速度和最坏停车距离标定。该策略不审批导航路径，不能替代定位可靠性、底盘避障或现场安全措施。
+Server直接采用插件确认的区域布尔结果。插件对称使用连续3个新定位采样确认进入或离开，检测整个多边形及任意边的进入；边界保持最后确认结果并重置候选计数。500ms内无新定位或子地图变化时重新确认；重复发布不计数。最后确认占用与观测有效性分开保存，失效不代表已经离开。
+
+通行许可只有WAITING、GRANTED、CLOSED；ready记录等待车位就绪、entered记录已确认入区。短暂观测或通信失效暂停并保留占用，恢复后重新评估，不产生永久UNKNOWN。位姿坐标仅用于路径查询和车位距离复核；心跳不再作为第二个占用来源。到达预留车位时仍须TaskHub到达证明、有效区外确认和距离复核。
+
+approach_distance_m缺省2m，允许显式0及有限非负数；仅通行口提前暂停，其他边按0m保护。具体行驶路线、制动距离和实体避障由定位导航处理。
 
 每次有效首次新任务或显式 reset 都会归档旧交通状态，重新根据新观测登记占用。离线设备的旧占用不会继承；这不代表通道实际已经清空。普通重分配和同轮重启不清锁。入口连续等待默认 60 秒后整轮 FAILED，本轮不按超时放行。
 
@@ -94,10 +109,16 @@ ros2 service call /mission_dispatch/traffic/reconcile rcl_interfaces/srv/SetPara
 ]}'
 ```
 
-核查须匹配持久化上下文和原占用；已观测到的设备不能仍在通道内；离线设备由操作员的明确空闲确认兜底。接口和路线字段扩展集中在插件的 `src/traffic/traffic_control.cpp`；底座通过 `TaskPluginContext::ControlPlaneHooks` 提供控制和位姿观测。位姿与本机单调接收时刻在同一锁下复制，500ms 内有效，不修改源里程计时间戳。导航中插点先复用原暂停和取消确认；当前点动作执行中则把插入段放到当前点之后，不中断或重跑动作。人工暂停保持暂停。重复路线、充电或返安全点阶段拒绝插入，不隐式修改这些单机功能。
+核查须匹配持久化上下文和原占用；仍有有效区内观测时拒绝，离线或无观测设备由操作员的明确空闲确认兜底。接口和路线字段扩展集中在插件的 `src/traffic/traffic_control.cpp`；底座通过 `TaskPluginContext::ControlPlaneHooks` 提供控制和位姿观测。位姿与本机单调接收时刻在同一锁下复制，500ms 内有效，不修改源里程计时间戳。导航中插点先复用原暂停和取消确认；当前点动作执行中则把插入段放到当前点之后，不中断或重跑动作。人工暂停保持暂停。重复路线、充电或返安全点阶段拒绝插入，不隐式修改这些单机功能。
 
-有交通标记的路线在完成前由插件检查，只有出区闭环完成才允许封存。区域内最后业务点追加出区段，仍是同一个 execution_id；正常穿行使用出区侧车位，区域内终点返回申请侧预留车位，初始进入侧未知则 A 侧优先、无空位用 B 侧。出区段只含预留车位和等待动作；授权出区车位到达后该等待动作结束。没有交通标记时完成检查直接放行，原单机完成流程保持。
+有交通标记的路线在完成前由插件检查，只有出区闭环完成才允许封存。区域内最后业务点追加出区段，仍是同一个 execution_id；等待和出区统一从区域共享车位池按可达路径选位，不按入口绑定。出区段只含预留车位和等待动作；授权出区车位到达后该等待动作结束。没有交通标记时完成检查直接放行，原单机完成流程保持。
 
 部署前应完成本地模拟，再以低速、单通道实测停车距离。测试记录见 Server TEST_LOG。
 
 完成确认成功后，设备停止交通运动控制，避免 TaskHub 监控关闭导致终态延迟时基于旧状态发出暂停。已失败或取消的路线不再重复发送暂停；Server 对未结算占用的处理保持不变。
+
+### 车位到达上报与平台事件
+
+Agent复用现有reached_waypoint_ids、waiting_task_id、navigation_stopped与pose构造Server车位到达证明，不新增TaskHub命令。Server的traffic_parking_arrival_tolerance_m（默认0.5米）仅用于已确认到达后的位姿复核，不更改precise导航策略。已有有效本机交通暂停与停车确认时，Agent不反复发送pause；确认失效或状态过期时保留重试。
+
+平台输出插件为不在静态业务路线中的临时车位保存实际发送的导航目标，move.complete透传该目标的XYZ、子地图与四元数对应Yaw；坐标含义与普通航点一致，均为到达目标坐标，不是实测停车坐标。临时点waypoint_uid保持空，不冒充业务点。

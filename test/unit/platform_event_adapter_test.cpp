@@ -1,3 +1,4 @@
+#include <cmath>
 #include <map>
 
 #include <gtest/gtest.h>
@@ -95,6 +96,46 @@ TEST(PlatformEventAdapterTest, EmptyMetadataPreservesSingleRobotEventFields) {
   EXPECT_EQ(fields.at("waypoint_id"), "1");
   EXPECT_EQ(fields.at("waypoint_uid"), "");
   EXPECT_EQ(fields.count("name"), 0u);
+}
+
+TEST(PlatformEventAdapterTest, RuntimeParkingArrivalUsesLastNavigationGoal) {
+  PlatformEventAdapter adapter;
+  PlatformSinkContext context;
+  context.odometry_pose = [] { return std::optional<OutputOdometryPose>{}; };
+  context.navigation_pose = [] { return std::optional<geometry_msgs::msg::Pose>{}; };
+  context.waypoint = [](uint32_t) { return std::optional<WaypointDef>{}; };
+  std::map<std::string, std::string> fields;
+  adapter.initialize(context, [&](const auto&, const auto&, const auto&, const OutputFields& output) {
+    fields.clear();
+    for (const auto& field : output) ASSERT_TRUE(fields.emplace(field.identifier, field.value).second);
+  });
+  Event goal{};
+  goal.route_execution_id = "execution";
+  goal.waypoint_id = 7;
+  goal.frame_id = "map_000";
+  goal.x = -0.1;
+  goal.y = -11.1;
+  goal.z = 0.281275;
+  goal.qz = -std::sqrt(0.5);
+  goal.qw = std::sqrt(0.5);
+  adapter.publish_navigation_start(goal);
+  Event arrival{};
+  arrival.waypoint_id = 7;
+  adapter.emit(OutputEventKind::NavigationReached, arrival);
+  EXPECT_EQ(fields.at("pos_x"), "-0.100000");
+  EXPECT_EQ(fields.at("pos_y"), "-11.100000");
+  EXPECT_EQ(fields.at("pos_z"), "0.281275");
+  EXPECT_DOUBLE_EQ(std::stod(fields.at("yaw")), 270.0);
+  EXPECT_EQ(fields.at("frame_id"), "map_000");
+  EXPECT_EQ(fields.at("waypoint_uid"), "");
+  // A different point or execution must never inherit an earlier parking goal.
+  arrival.route_execution_id = "other";
+  adapter.emit(OutputEventKind::NavigationReached, arrival);
+  EXPECT_EQ(fields.at("pos_x"), "0.000000");
+  arrival.route_execution_id.clear();
+  arrival.waypoint_id = 8;
+  adapter.emit(OutputEventKind::NavigationReached, arrival);
+  EXPECT_EQ(fields.at("pos_x"), "0.000000");
 }
 
 }  // namespace

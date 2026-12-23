@@ -53,9 +53,9 @@ def run(executable, enabled):
                     response = wait(client.call_async(Trigger.Request()), node)
                     assert response.success
                     value = json.loads(response.message)
-                    assert set(value) == {"instance_id", "owned_pause", "runtime_insertion"}
+                    assert set(value) == {"instance_id", "owned_pause", "runtime_insertion", "region_observation"}
                     assert value["instance_id"] and value["owned_pause"] is True
-                    assert value["runtime_insertion"] is True
+                    assert value["runtime_insertion"] is True and value["region_observation"] is True
                     assert (json.loads(wait(client.call_async(
                         Trigger.Request()), node).message) == value)
                 else:

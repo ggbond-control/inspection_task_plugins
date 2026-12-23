@@ -29,7 +29,7 @@ namespace inspection_task_hub
         }
         nlohmann::json capabilities() const
         {
-          return {{"instance_id", instance_id_}, {"owned_pause", true}, {"runtime_insertion", true}};
+          return {{"instance_id", instance_id_}, {"owned_pause", true}, {"runtime_insertion", true}, {"region_observation", true}};
         }
         const std::string &instance_id() const { return instance_id_; }
         void configure(const YAML::Node& marker, const std::string &route_name)

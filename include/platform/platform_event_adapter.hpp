@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -83,6 +84,8 @@ class PlatformEventAdapter {
 
   PlatformSinkContext context_;
   ReportOutput report_;
+  std::optional<Event> navigation_target_;
+  std::mutex navigation_target_mutex_;
   std::unique_ptr<PlatformActionEventPublisher> platform_action_event_publisher_;
 };
 

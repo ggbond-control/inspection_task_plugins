@@ -247,6 +247,10 @@ void PlatformEventAdapter::publish_error_event(const Event& event,
 }
 
 void PlatformEventAdapter::publish_navigation_start(const Event& event) {
+  {
+    std::lock_guard<std::mutex> lock(navigation_target_mutex_);
+    navigation_target_ = event;
+  }
   const auto pose = context_.navigation_pose();
   const double current_x = pose ? pose->position.x : 0.0;
   const double current_y = pose ? pose->position.y : 0.0;
@@ -281,7 +285,9 @@ void PlatformEventAdapter::publish_navigation_complete(const Event& event) {
       "move.complete",
       "导航完成",
       "info",
-      {PlatformActionEventPublisher::field("waypoint_id", "航点ID", "text",
+      {PlatformActionEventPublisher::field("frame_id", "子地图", "text",
+                                           event.frame_id.empty() ? current_frame_id() : event.frame_id),
+       PlatformActionEventPublisher::field("waypoint_id", "航点ID", "text",
                                            std::to_string(event.waypoint_id)),
        PlatformActionEventPublisher::field("pos_x", "当前位置X坐标", "float",
                                            std::to_string(event.x),
@@ -991,6 +997,11 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
   switch (kind) {
     case OutputEventKind::NavigationReached: {
       Event arrival = event;
+      std::optional<Event> target;
+      {
+        std::lock_guard<std::mutex> lock(navigation_target_mutex_);
+        target = navigation_target_;
+      }
       if (const auto waypoint = context_.waypoint(event.waypoint_id)) {
         arrival.frame_id = waypoint->frame_id;
         arrival.x = waypoint->x;
@@ -1000,6 +1011,19 @@ void PlatformEventAdapter::emit(OutputEventKind kind, const Event& event) {
         arrival.qy = waypoint->qy;
         arrival.qz = waypoint->qz;
         arrival.qw = waypoint->qw;
+      } else if (target && target->waypoint_id == event.waypoint_id &&
+                 (event.route_execution_id.empty() ||
+                  event.route_execution_id == target->route_execution_id)) {
+        // Runtime traffic points are absent from the immutable business route.
+        // Use the goal actually sent, preserving the existing target-coordinate semantics.
+        arrival.frame_id = target->frame_id;
+        arrival.x = target->x;
+        arrival.y = target->y;
+        arrival.z = target->z;
+        arrival.qx = target->qx;
+        arrival.qy = target->qy;
+        arrival.qz = target->qz;
+        arrival.qw = target->qw;
       }
       publish_navigation_complete(arrival);
       break;

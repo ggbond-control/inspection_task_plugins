@@ -16,7 +16,7 @@
 | --- | --- |
 | `TriggerTask` | 站立（`stand`）、趴下（`lie`）等标准触发动作 |
 | `MotionCommand` | 路线模式、限速（`set_speed_limit`）、步态（`set_gait`）控制 |
-| `TrafficControl` | 窄路有主暂停、停车确认、运行时插点、traffic_wait 授权及完成前出区检查。默认启用，设定启动参数 `traffic_control_enabled:=false` 可关闭。 |
+| `TrafficControl` | 独立区域观测、窄路有主暂停、停车确认、运行时插点、traffic_wait 授权及完成前出区检查。默认启用，设定启动参数 `traffic_control_enabled:=false` 可关闭。 |
 | `GimbalTask` | 云台轨迹控制、相机参数设置及双坐标/手动对焦标定（默认标定文件 `config/device_calibration/d1m.yaml`） |
 | `MediaTasks` | 抓拍录像（`capture`）、算法会话启停与告警抓拍 |
 | `LiveStreamPolicy` | 在航点设置外部视频推流策略（`set_live_stream_policy`） |
