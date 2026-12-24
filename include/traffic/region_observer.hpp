@@ -101,9 +101,18 @@ class RegionObserver {
                Clock::time_point received) {
     if (received <= last_)
       return;  // Repeated timer publications are not new measurements.
-    if (last_ != Clock::time_point{} &&
-        (received - last_ > std::chrono::milliseconds(500) || map != map_))
-      invalidate();
+    if (last_ != Clock::time_point{}) {
+      if (received - last_ > std::chrono::milliseconds(500)) {
+        invalidate();
+      } else if (map != map_) {
+        // A fresh map change is a new debounce sequence, not lost sensing.
+        // Retain confirmed occupancy until three samples establish its change.
+        for (auto& [_, state] : states_) {
+          state.candidate = 0;
+          state.count = 0;
+        }
+      }
+    }
     last_ = received;
     map_ = map;
     for (const auto& region : config_["corridors"]) {

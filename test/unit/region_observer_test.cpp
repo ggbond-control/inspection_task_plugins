@@ -93,13 +93,41 @@ TEST_F(RegionObserverTest, GapRecoversAfterThreeFreshSamples) {
 TEST_F(RegionObserverTest, MapChangeRestartsBothDirections) {
   sample(1, 1, 3);
   sample(1, 1, 2, "map_002");
-  EXPECT_FALSE(valid());
+  EXPECT_TRUE(valid());
+  EXPECT_TRUE(inside());
   sample(1, 1, 1, "map_002");
   EXPECT_TRUE(valid());
   EXPECT_FALSE(inside());
   sample(1, 1);
-  EXPECT_FALSE(valid());
+  EXPECT_TRUE(valid());
+  EXPECT_FALSE(inside());
   sample(1, 1, 2);
+  EXPECT_TRUE(inside());
+}
+TEST_F(RegionObserverTest, FreshMapChangeOutsideDoesNotInvalidateObservation) {
+  sample(-1, 1, 3);
+  const auto generation = observer.snapshot(true)["generation"];
+  for (const auto* map : {"map_002", "map_003", "map_001"}) {
+    sample(-1, 1, 1, map);
+    EXPECT_TRUE(valid());
+    EXPECT_FALSE(inside());
+    EXPECT_EQ(observer.snapshot(true)["generation"], generation);
+  }
+}
+TEST_F(RegionObserverTest, MapChangeDoesNotHideGapOrExplicitInvalidation) {
+  sample(1, 1, 3);
+  time += 1s;
+  sample(1, 1, 2, "map_002");
+  EXPECT_FALSE(valid());
+  EXPECT_TRUE(inside());
+  sample(1, 1, 1, "map_002");
+  EXPECT_TRUE(valid());
+  EXPECT_FALSE(inside());
+  observer.invalidate();
+  sample(1, 1, 2);
+  EXPECT_FALSE(valid());
+  sample(1, 1);
+  EXPECT_TRUE(valid());
   EXPECT_TRUE(inside());
 }
 TEST_F(RegionObserverTest, MissingPoseNeverClearsConfirmedOccupancy) {

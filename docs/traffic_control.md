@@ -54,6 +54,8 @@ TaskHub的TrafficControl插件独立读取当前导航地图包的map_regions.js
 
 config为插件读取的地图／窄路投影；Agent规范化并计算配置摘要，转发时省略config。generation在地图包或标注变更时递增。pose.sequence来自本机单调接收时刻；状态sequence只用于消息排序，不能将定时器重复发布当成新定位。有效性要求地图、定位和各区确认结果均可用。路线未启动时execution_id为空，区域监测仍可使用。
 
+区域进出使用对称的连续3个新采样确认。新鲜定位下切换子地图只重启候选计数，保留确认结果及有效性，避免正常换图引发路线暂停；占用改变仍需3个采样，不按地图名立即释放。定位间断超过500ms、导航不可用、地图包或标注变更后，观测失效并重新确认。Agent只根据插件上报的区域事实控制交通；没有申请或确认占用且当前地图无窄路时，不因区域重确认取消业务导航。真实定位／状态流超时、相关区域观测无效及许可失效的保护保留。
+
 状态另含 `target`（内部 id、map_id、XYZ position、temporary）、`route_tail`、`waiting_task_id`、`reached_waypoint_ids` 和 `completion_authorized`。等待授权动作保持 RUNNING，waiting_task_id 指示当前阻塞动作；普通 resume 不会完成它。
 
 累计导航快照追加 `waypoint_ids`，有临时点时另带 `inserted_waypoint_ids`。原航点不重编号，原任务结果及 execution_id 保持；Agent 按显式内部航点 ID 映射业务字符串 ID，临时点不完成业务任务。
