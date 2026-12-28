@@ -239,7 +239,7 @@ class SingleDetectionChain(unittest.TestCase):
         self.node.create_service(Trigger, '/monitor/acoustic/stop', acoustic_stop)
         self.node.create_service(Trigger, '/monitor/gas/start', start)
         for source in ('gas', 'atmospheric', 'acoustic'):
-            self.node.create_service(SetParameters, f'/monitor/{source}/set_task_thresholds',
+            self.node.create_service(SetParameters, f'/monitor/{source}/set_parameters',
                                      task_thresholds(source))
         self.node.create_service(Trigger, '/monitor/smoke/start', smoke_start)
         self.node.create_service(Trigger, '/monitor/smoke/stop', smoke_stop,

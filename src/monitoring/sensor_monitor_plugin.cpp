@@ -121,8 +121,7 @@ class AcousticMonitor final : public IMonitor {
     }
     if (!parameters.empty()) {
       acoustic_set_parameters_client_ = node.create_client<rcl_interfaces::srv::SetParameters>(
-          parameters.substr(0, parameters.find_last_of('/') + 1) + "set_task_thresholds",
-          rmw_qos_profile_services_default, group_);
+          parameters, rmw_qos_profile_services_default, group_);
     }
     subscription_ = node.create_subscription<diagnostic_msgs::msg::DiagnosticStatus>(
         node.get_parameter("acoustic_status_topic").as_string(),
@@ -435,7 +434,7 @@ void register_gas_monitor(TaskPluginContext& context, const std::string& type,
   auto group = supports_thresholds ?
       context.node().create_callback_group(rclcpp::CallbackGroupType::Reentrant) : nullptr;
   auto thresholds_client = group ? context.node().create_client<ThresholdRequest>(
-      prefix + "/set_task_thresholds", rmw_qos_profile_services_default, group) : nullptr;
+      prefix + "/set_parameters", rmw_qos_profile_services_default, group) : nullptr;
   auto monitor = std::make_shared<SensorMonitor>(
       [device, activate = hooks.activate, logger, name, start_failure,
        type, thresholds_client, group, stop](const Event& event) {
