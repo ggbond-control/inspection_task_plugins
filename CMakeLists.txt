@@ -9,6 +9,7 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(inspection_task_hub REQUIRED)
+find_package(inspection_sensor_sdk REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -65,6 +66,7 @@ target_include_directories(inspection_task_plugins PRIVATE include)
 ament_target_dependencies(inspection_task_plugins pluginlib rclcpp rclcpp_action rcl_interfaces std_msgs std_srvs diagnostic_msgs inspection_interfaces geometry_msgs nav_msgs control_msgs ament_index_cpp)
 target_link_libraries(inspection_task_plugins
   inspection_task_hub::task_hub_plugin_api
+  inspection_sensor_sdk::inspection_sensor_sdk
   nlohmann_json::nlohmann_json
   JsonCpp::JsonCpp
   CURL::libcurl
@@ -113,7 +115,7 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=188 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
         RMW_IMPLEMENTATION=rmw_fastrtps_cpp)
   target_include_directories(generic_sensor_plugin_test PRIVATE include)
-  target_link_libraries(generic_sensor_plugin_test inspection_task_plugins inspection_task_hub::task_hub_core)
+  target_link_libraries(generic_sensor_plugin_test inspection_task_plugins inspection_task_hub::task_hub_core inspection_sensor_sdk::inspection_sensor_sdk)
   ament_target_dependencies(generic_sensor_plugin_test pluginlib rclcpp rcl_interfaces std_msgs std_srvs diagnostic_msgs)
   foreach(sensor_test IN ITEMS atmospheric_monitor_test ultrahigh_monitor_test alarm_rearm_smoke_test smoke_alarm_metadata_test)
     add_executable(${sensor_test} test/unit/${sensor_test}.cpp)

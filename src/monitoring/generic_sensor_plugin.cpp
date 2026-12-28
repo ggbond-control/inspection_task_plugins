@@ -271,6 +271,13 @@ std::vector<GenericSensorSpec> parse_generic_sensors_json(const std::string& jso
       spec.requires_rearm = it->get<bool>();
     }
 
+    if (const auto it = entry.find("require_descriptor"); it != entry.end()) {
+      if (!it->is_boolean()) {
+        throw std::invalid_argument(ctx + " field 'require_descriptor' must be a boolean");
+      }
+      spec.require_descriptor = it->get<bool>();
+    }
+
     specs.push_back(std::move(spec));
   }
   return specs;
@@ -282,7 +289,8 @@ GenericSensorMonitor::GenericSensorMonitor(
     hub::TaskPluginContext::LogEvent log_event,
     std::chrono::milliseconds service_timeout,
     std::map<std::string, GenericSensorSpec> sensors,
-    std::optional<GenericSensorSpec> fixed_sensor)
+    std::optional<GenericSensorSpec> fixed_sensor,
+    std::map<std::string, std::shared_ptr<DescriptorState>> descriptors)
     : node_(node),
       logger_(node.get_logger()),
       group_(std::move(callback_group)),
@@ -290,7 +298,8 @@ GenericSensorMonitor::GenericSensorMonitor(
                      : hub::TaskPluginContext::LogEvent([](const std::string&, const std::string&) {})),
       service_timeout_(service_timeout),
       sensors_(std::move(sensors)),
-      fixed_sensor_(std::move(fixed_sensor)) {}
+      fixed_sensor_(std::move(fixed_sensor)),
+      descriptors_(std::move(descriptors)) {}
 
 rclcpp::Client<GenericSensorMonitor::Trigger>::SharedPtr
 GenericSensorMonitor::get_trigger_client(const std::string& service_name) {
@@ -416,44 +425,111 @@ bool GenericSensorMonitor::start(const hub::Event& command, ReportSample report)
     sensor_id = derive_sensor_name(prefix);
   }
 
+  YAML::Node task_cfg;
+  if (data && data.IsMap()) {
+    if (const auto cfg = data["config"]; cfg && cfg.IsDefined() && !cfg.IsNull()) {
+      task_cfg = cfg;
+    } else if (const auto thr = data["thresholds"]; thr && thr.IsDefined() && !thr.IsNull()) {
+      task_cfg = thr;
+    }
+  }
+  const bool has_task_config = task_cfg && task_cfg.IsDefined() && !task_cfg.IsNull();
+
+  bool require_descriptor = false;
+  if (fixed_sensor_) {
+    require_descriptor = fixed_sensor_->require_descriptor;
+  } else if (const auto spec_it = sensors_.find(sensor_id); spec_it != sensors_.end()) {
+    require_descriptor = spec_it->second.require_descriptor;
+  }
+
+  if (const auto desc_it = descriptors_.find(sensor_id); desc_it != descriptors_.end() && desc_it->second) {
+    const auto& desc_state = desc_it->second;
+    bool received = false;
+    bool valid = false;
+    std::string error;
+    inspection_sensor_sdk::DescriptorValidationResult info;
+
+    if (require_descriptor) {
+      const auto wait_timeout = std::min(service_timeout_, std::chrono::milliseconds(2000));
+      std::unique_lock<std::mutex> lock(desc_state->mutex);
+      if (!desc_state->received) {
+        desc_state->cv.wait_for(lock, wait_timeout, [&] { return desc_state->received; });
+      }
+      received = desc_state->received;
+      valid = desc_state->valid;
+      error = desc_state->error;
+      info = desc_state->info;
+      lock.unlock();
+
+      if (!received) {
+        const std::string reason = "missing descriptor on " + prefix + "/descriptor";
+        RCLCPP_ERROR(logger_, "Sensor contract check failed for '%s': %s",
+                     sensor_id.c_str(), reason.c_str());
+        log_("sensor_contract_error", sensor_id + ": " + reason);
+        return false;
+      }
+      if (!valid) {
+        const std::string reason = error.empty() ? "invalid descriptor" : error;
+        RCLCPP_ERROR(logger_, "Sensor contract check failed for '%s': %s",
+                     sensor_id.c_str(), reason.c_str());
+        log_("sensor_contract_error", sensor_id + ": " + reason);
+        return false;
+      }
+      if (has_task_config && !info.capabilities.configure) {
+        const std::string reason =
+            "task specifies config/thresholds but descriptor does not advertise 'configure' capability";
+        RCLCPP_ERROR(logger_, "Sensor contract check failed for '%s': %s",
+                     sensor_id.c_str(), reason.c_str());
+        log_("sensor_contract_error", sensor_id + ": " + reason);
+        return false;
+      }
+    } else {
+      std::lock_guard<std::mutex> lock(desc_state->mutex);
+      received = desc_state->received;
+      valid = desc_state->valid;
+      error = desc_state->error;
+      if (!received) {
+        RCLCPP_WARN(logger_,
+                    "Sensor '%s' has no descriptor on %s/descriptor (require_descriptor=false); proceeding",
+                    sensor_id.c_str(), prefix.c_str());
+      } else if (!valid) {
+        RCLCPP_WARN(logger_,
+                    "Sensor '%s' has invalid descriptor on %s/descriptor (%s) (require_descriptor=false); proceeding",
+                    sensor_id.c_str(), prefix.c_str(), error.c_str());
+      }
+    }
+  }
+
   const auto start_client = get_trigger_client(prefix + "/start");
   if (!hub::call_trigger_service(logger_, log_, start_client, prefix + "/start", service_timeout_)) {
     return false;
   }
 
   bool config_applied = false;
-  if (data && data.IsMap()) {
-    YAML::Node task_cfg;
-    if (const auto cfg = data["config"]; cfg && cfg.IsDefined() && !cfg.IsNull()) {
-      task_cfg = cfg;
-    } else if (const auto thr = data["thresholds"]; thr && thr.IsDefined() && !thr.IsNull()) {
-      task_cfg = thr;
+  if (has_task_config) {
+    std::string config_json;
+    try {
+      config_json = yaml_to_json(task_cfg).dump();
+    } catch (const std::exception& error) {
+      RCLCPP_ERROR(logger_, "Failed to serialize task config for %s: %s",
+                   prefix.c_str(), error.what());
+      const auto stop_client = get_trigger_client(prefix + "/stop");
+      (void)hub::call_trigger_service(logger_, log_, stop_client, prefix + "/stop",
+                                      service_timeout_);
+      return false;
     }
-    if (task_cfg && task_cfg.IsDefined() && !task_cfg.IsNull()) {
-      std::string config_json;
-      try {
-        config_json = yaml_to_json(task_cfg).dump();
-      } catch (const std::exception& error) {
-        RCLCPP_ERROR(logger_, "Failed to serialize task config for %s: %s",
-                     prefix.c_str(), error.what());
-        const auto stop_client = get_trigger_client(prefix + "/stop");
-        (void)hub::call_trigger_service(logger_, log_, stop_client, prefix + "/stop",
-                                        service_timeout_);
-        return false;
-      }
 
-      rcl_interfaces::msg::Parameter param;
-      param.name = "task_config_json";
-      param.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
-      param.value.string_value = std::move(config_json);
-      if (!set_parameter(prefix, param, true)) {
-        const auto stop_client = get_trigger_client(prefix + "/stop");
-        (void)hub::call_trigger_service(logger_, log_, stop_client, prefix + "/stop",
-                                        service_timeout_);
-        return false;
-      }
-      config_applied = true;
+    rcl_interfaces::msg::Parameter param;
+    param.name = "task_config_json";
+    param.value.type = rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
+    param.value.string_value = std::move(config_json);
+    if (!set_parameter(prefix, param, true)) {
+      const auto stop_client = get_trigger_client(prefix + "/stop");
+      (void)hub::call_trigger_service(logger_, log_, stop_client, prefix + "/stop",
+                                      service_timeout_);
+      return false;
     }
+    config_applied = true;
   }
 
   rclcpp::SubscriptionOptions sub_options;
@@ -529,9 +605,68 @@ void GenericSensorPlugin::initialize(hub::TaskPluginContext& context) {
   const auto health = context.health_hooks();
   const auto qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort();
 
+  const auto descriptor_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+  rclcpp::SubscriptionOptions desc_sub_options;
+  desc_sub_options.callback_group = group;
+
   std::map<std::string, GenericSensorSpec> sensor_map;
+  std::map<std::string, std::shared_ptr<DescriptorState>> descriptor_map;
   for (const auto& spec : specs) {
     sensor_map.emplace(spec.id, spec);
+
+    auto desc_state = std::make_shared<DescriptorState>();
+    descriptor_states_.push_back(desc_state);
+    descriptor_map.emplace(spec.id, desc_state);
+
+    std::shared_ptr<HealthState> health_state;
+    if (spec.register_health) {
+      health_state = std::make_shared<HealthState>();
+      health_states_.push_back(health_state);
+    }
+
+    const auto logger = node.get_logger();
+    const auto desc_topic = spec.prefix + "/descriptor";
+    descriptor_subscriptions_.push_back(node.create_subscription<std_msgs::msg::String>(
+        desc_topic, descriptor_qos,
+        [desc_state, health_state, logger, desc_topic,
+         id = spec.id, prefix = spec.prefix,
+         require_properties = !spec.property_key.empty(),
+         register_health = spec.register_health,
+         require_descriptor = spec.require_descriptor,
+         report = health.report_module_health](const std_msgs::msg::String& msg) {
+          const auto result = inspection_sensor_sdk::parse_and_validate_descriptor(
+              msg.data, id, prefix, require_properties, false);
+          if (!result.ok) {
+            RCLCPP_ERROR(logger, "Invalid descriptor for sensor '%s' on %s: %s",
+                         id.c_str(), desc_topic.c_str(), result.error.c_str());
+          }
+          {
+            std::lock_guard<std::mutex> lock(desc_state->mutex);
+            desc_state->received = true;
+            desc_state->valid = result.ok;
+            desc_state->error = result.ok ? std::string{} : result.error;
+            desc_state->info = result;
+          }
+          desc_state->cv.notify_all();
+
+          if (register_health && require_descriptor && report) {
+            if (!result.ok) {
+              report(id, false);
+            } else if (health_state) {
+              bool has_status = false;
+              bool status_healthy = false;
+              {
+                std::lock_guard<std::mutex> lock(health_state->mutex);
+                has_status = health_state->has_status;
+                status_healthy = health_state->status_healthy;
+              }
+              if (has_status) {
+                report(id, status_healthy);
+              }
+            }
+          }
+        },
+        desc_sub_options));
 
     if (!spec.property_key.empty()) {
       auto entry = std::make_shared<PropertyEntry>();
@@ -539,7 +674,6 @@ void GenericSensorPlugin::initialize(hub::TaskPluginContext& context) {
       entry->offline_json = spec.offline_property_json;
       property_entries_.push_back(entry);
 
-      const auto logger = node.get_logger();
       const auto clock = node.get_clock();
       const auto topic = spec.prefix + "/properties";
       property_subscriptions_.push_back(node.create_subscription<std_msgs::msg::String>(
@@ -568,9 +702,21 @@ void GenericSensorPlugin::initialize(hub::TaskPluginContext& context) {
       const auto topic = spec.prefix + "/status";
       health_subscriptions_.push_back(node.create_subscription<Status>(
           topic, qos,
-          [report = health.report_module_health, id = spec.id](const Status& status) {
+          [desc_state, health_state, report = health.report_module_health,
+           id = spec.id, require_descriptor = spec.require_descriptor](const Status& status) {
+            const bool status_healthy = status.level < Status::ERROR;
+            if (health_state) {
+              std::lock_guard<std::mutex> lock(health_state->mutex);
+              health_state->has_status = true;
+              health_state->status_healthy = status_healthy;
+            }
             if (report) {
-              report(id, status.level < Status::ERROR);
+              bool descriptor_ok = true;
+              if (require_descriptor) {
+                std::lock_guard<std::mutex> lock(desc_state->mutex);
+                descriptor_ok = desc_state->valid;
+              }
+              report(id, status_healthy && descriptor_ok);
             }
           }));
       if (health.register_module) {
@@ -580,7 +726,7 @@ void GenericSensorPlugin::initialize(hub::TaskPluginContext& context) {
 
     if (!spec.task_type.empty() && spec.task_type != "sensor_monitor") {
       auto alias_monitor = std::make_shared<GenericSensorMonitor>(
-          node, group, log, service_timeout, sensor_map, spec);
+          node, group, log, service_timeout, sensor_map, spec, descriptor_map);
       hub::TaskConfigOptions options;
       options.consumes_data = true;
       context.register_config(
@@ -594,7 +740,8 @@ void GenericSensorPlugin::initialize(hub::TaskPluginContext& context) {
   }
 
   auto generic_monitor = std::make_shared<GenericSensorMonitor>(
-      node, group, log, service_timeout, std::move(sensor_map), std::nullopt);
+      node, group, log, service_timeout, std::move(sensor_map), std::nullopt,
+      std::move(descriptor_map));
   hub::TaskConfigOptions options;
   options.consumes_data = true;
   context.register_config(

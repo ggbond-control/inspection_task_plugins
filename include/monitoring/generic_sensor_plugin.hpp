@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <inspection_sensor_sdk/sensor_contract.hpp>
 #include <nlohmann/json.hpp>
 #include <rcl_interfaces/srv/set_parameters.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -32,6 +34,16 @@ struct GenericSensorSpec {
   std::string offline_property_json;
   bool register_health = false;
   bool requires_rearm = true;
+  bool require_descriptor = true;
+};
+
+struct DescriptorState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool received = false;
+  bool valid = false;
+  std::string error;
+  inspection_sensor_sdk::DescriptorValidationResult info;
 };
 
 // Parse and validate the generic_sensors_json parameter payload.
@@ -56,7 +68,8 @@ class GenericSensorMonitor final : public inspection_task_hub::IMonitor {
       inspection_task_hub::TaskPluginContext::LogEvent log_event,
       std::chrono::milliseconds service_timeout,
       std::map<std::string, GenericSensorSpec> sensors,
-      std::optional<GenericSensorSpec> fixed_sensor = std::nullopt);
+      std::optional<GenericSensorSpec> fixed_sensor = std::nullopt,
+      std::map<std::string, std::shared_ptr<DescriptorState>> descriptors = {});
 
   bool start(const inspection_task_hub::Event& command, ReportSample report) override;
   bool stop() override;
@@ -75,6 +88,7 @@ class GenericSensorMonitor final : public inspection_task_hub::IMonitor {
   std::chrono::milliseconds service_timeout_;
   std::map<std::string, GenericSensorSpec> sensors_;
   std::optional<GenericSensorSpec> fixed_sensor_;
+  std::map<std::string, std::shared_ptr<DescriptorState>> descriptors_;
 
   std::mutex mutex_;
   std::string active_prefix_;
@@ -98,8 +112,17 @@ class GenericSensorPlugin final : public inspection_task_hub::ITaskPlugin {
     std::string offline_json;
   };
 
+  struct HealthState {
+    std::mutex mutex;
+    bool has_status = false;
+    bool status_healthy = false;
+  };
+
   std::vector<std::shared_ptr<PropertyEntry>> property_entries_;
+  std::vector<std::shared_ptr<DescriptorState>> descriptor_states_;
+  std::vector<std::shared_ptr<HealthState>> health_states_;
   std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> property_subscriptions_;
+  std::vector<rclcpp::Subscription<std_msgs::msg::String>::SharedPtr> descriptor_subscriptions_;
   std::vector<rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr>
       health_subscriptions_;
 };

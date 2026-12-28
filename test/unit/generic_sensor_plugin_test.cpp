@@ -14,6 +14,7 @@
 
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <gtest/gtest.h>
+#include <inspection_sensor_sdk/sensor_contract.hpp>
 #include <nlohmann/json.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <rcl_interfaces/msg/parameter_type.hpp>
@@ -54,10 +55,17 @@ class FakeContext final : public hub::TaskPluginContext {
   std::vector<std::string> registered_health_modules;
   std::mutex health_mutex;
   std::vector<std::pair<std::string, bool>> health_reports;
+  std::mutex log_mutex;
+  std::vector<std::pair<std::string, std::string>> logged_events;
 
   rclcpp::Node& node() override { return node_; }
   TaskResult task_result_callback() override { return {}; }
-  LogEvent log_event_callback() override { return [](const std::string&, const std::string&) {}; }
+  LogEvent log_event_callback() override {
+    return [this](const std::string& type, const std::string& message) {
+      std::lock_guard<std::mutex> lock(log_mutex);
+      logged_events.emplace_back(type, message);
+    };
+  }
   ActionEvent action_event_callback() override { return {}; }
   ErrorEvent error_event_callback() override { return {}; }
   void register_failure_fallback(hub::TaskConfigParserRegistry::FailureFallback) override {}
@@ -119,7 +127,8 @@ TEST(GenericSensorSpecParseTest, ParsesValidAndAppliesDefaults) {
       "property_timeout_sec": 3.5,
       "offline_property_json": "{\"online\":false}",
       "register_health": true,
-      "requires_rearm": false
+      "requires_rearm": false,
+      "require_descriptor": false
     },
     {"id": "silent", "property_key": ""}
   ])";
@@ -137,6 +146,7 @@ TEST(GenericSensorSpecParseTest, ParsesValidAndAppliesDefaults) {
   EXPECT_EQ(specs[0].offline_property_json, "");
   EXPECT_FALSE(specs[0].register_health);
   EXPECT_TRUE(specs[0].requires_rearm);
+  EXPECT_TRUE(specs[0].require_descriptor);
 
   EXPECT_EQ(specs[1].id, "noise");
   EXPECT_EQ(specs[1].name, "Noise Sensor");
@@ -148,6 +158,7 @@ TEST(GenericSensorSpecParseTest, ParsesValidAndAppliesDefaults) {
   EXPECT_EQ(specs[1].offline_property_json, R"({"online":false})");
   EXPECT_TRUE(specs[1].register_health);
   EXPECT_FALSE(specs[1].requires_rearm);
+  EXPECT_FALSE(specs[1].require_descriptor);
 
   EXPECT_EQ(specs[2].property_key, "");
 }
@@ -169,6 +180,8 @@ TEST(GenericSensorSpecParseTest, RejectsInvalidSpecs) {
                std::invalid_argument);
   EXPECT_THROW(parse_generic_sensors_json(
                    R"([{"id":"a","task_type":"x_alarm"},{"id":"b","task_type":"x_alarm"}])"),
+               std::invalid_argument);
+  EXPECT_THROW(parse_generic_sensors_json(R"([{"id":"a","require_descriptor":"yes"}])"),
                std::invalid_argument);
 }
 
@@ -192,6 +205,29 @@ class GenericSensorPluginRosTest : public testing::Test {
     server_node_.reset();
     node_.reset();
     rclcpp::shutdown();
+  }
+
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr make_descriptor_publisher(
+      const std::string& prefix) {
+    return server_node_->create_publisher<std_msgs::msg::String>(
+        prefix + "/descriptor",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
+  }
+
+  static std_msgs::msg::String make_valid_descriptor(const std::string& id,
+                                                     const std::string& prefix,
+                                                     bool properties = false,
+                                                     bool configure = false) {
+    inspection_sensor_sdk::SensorDescriptor desc;
+    desc.sensor_id = id;
+    desc.name = id;
+    desc.prefix = prefix;
+    desc.capabilities.monitor = true;
+    desc.capabilities.properties = properties;
+    desc.capabilities.configure = configure;
+    std_msgs::msg::String msg;
+    msg.data = desc.to_json();
+    return msg;
   }
 
   static bool wait_until(const std::function<bool()>& pred,
@@ -263,9 +299,12 @@ TEST_F(GenericSensorPluginRosTest, PropertiesPassthroughHealthAndConfigValidatio
       "/monitor/dust_prop_test/properties", qos);
   auto status_pub = server_node_->create_publisher<Status>(
       "/monitor/dust_prop_test/status", qos);
+  auto desc_pub = make_descriptor_publisher("/monitor/dust_prop_test");
   ASSERT_TRUE(wait_until([&] {
-    return prop_pub->get_subscription_count() > 0 && status_pub->get_subscription_count() > 0;
+    return prop_pub->get_subscription_count() > 0 && status_pub->get_subscription_count() > 0 &&
+           desc_pub->get_subscription_count() > 0;
   }));
+  desc_pub->publish(make_valid_descriptor("dust", "/monitor/dust_prop_test", true, false));
 
   std_msgs::msg::String valid_msg;
   valid_msg.data = R"({"online":true,"pm25":12.5})";
@@ -282,25 +321,29 @@ TEST_F(GenericSensorPluginRosTest, PropertiesPassthroughHealthAndConfigValidatio
   // Timeout falls back to offline_property_json.
   ASSERT_TRUE(wait_until([&] { return prop() == R"({"online":false})"; }, 1000ms));
 
-  // Health reports from <prefix>/status.
+  // Health reports from <prefix>/status (wait for descriptor validity to propagate).
   Status ok_status;
   ok_status.level = Status::WARN;
-  status_pub->publish(ok_status);
   ASSERT_TRUE(wait_until([&] {
+    status_pub->publish(ok_status);
     std::lock_guard<std::mutex> lock(ctx.health_mutex);
-    return !ctx.health_reports.empty();
+    return !ctx.health_reports.empty() && ctx.health_reports.back().second;
   }));
   {
     std::lock_guard<std::mutex> lock(ctx.health_mutex);
     EXPECT_EQ(ctx.health_reports.back().first, "dust");
     EXPECT_TRUE(ctx.health_reports.back().second);
   }
+  const size_t before_err = [&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size();
+  }();
   Status err_status;
   err_status.level = Status::ERROR;
   status_pub->publish(err_status);
   ASSERT_TRUE(wait_until([&] {
     std::lock_guard<std::mutex> lock(ctx.health_mutex);
-    return ctx.health_reports.size() >= 2U;
+    return ctx.health_reports.size() > before_err;
   }));
   {
     std::lock_guard<std::mutex> lock(ctx.health_mutex);
@@ -371,10 +414,13 @@ TEST_F(GenericSensorPluginRosTest, MonitorLifecycleConfigStatusAndRestoreDefault
       });
   auto status_pub = server_node_->create_publisher<Status>(
       "/monitor/dust_life/status", rclcpp::QoS(rclcpp::KeepLast(10)).best_effort());
+  auto desc_pub = make_descriptor_publisher("/monitor/dust_life");
+  desc_pub->publish(make_valid_descriptor("dust", "/monitor/dust_life", false, true));
 
   GenericSensorPlugin plugin;
   FakeContext ctx(*node_);
   plugin.initialize(ctx);
+  ASSERT_TRUE(wait_until([&] { return desc_pub->get_subscription_count() > 0; }));
 
   // 1) Generic sensor_monitor with sensor_id + data.config.
   auto monitor = ctx.monitors.at("sensor_monitor").monitor;
@@ -493,6 +539,281 @@ TEST_F(GenericSensorPluginRosTest, MonitorLifecycleConfigStatusAndRestoreDefault
     EXPECT_EQ(start_calls, 2);
     EXPECT_EQ(stop_calls, 2);
     EXPECT_EQ(restore_calls, 1);
+  }
+}
+
+TEST_F(GenericSensorPluginRosTest, DescriptorGateAllowsValidDescriptor) {
+  const std::string prefix = "/monitor/desc_ok";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_ok", "prefix": "/monitor/desc_ok", "property_key": "", "require_descriptor": true}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.5);
+
+  std::atomic<int> start_calls{0};
+  auto start_srv = server_node_->create_service<Trigger>(
+      prefix + "/start",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        ++start_calls;
+        resp->success = true;
+      });
+  auto stop_srv = server_node_->create_service<Trigger>(
+      prefix + "/stop",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        resp->success = true;
+      });
+  auto desc_pub = make_descriptor_publisher(prefix);
+  desc_pub->publish(make_valid_descriptor("desc_ok", prefix, false, false));
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+
+  auto monitor = ctx.monitors.at("sensor_monitor").monitor;
+  hub::Event cmd{};
+  cmd.raw_config = std::make_shared<const YAML::Node>(YAML::Load(R"(
+    type: sensor_monitor
+    data:
+      sensor_id: desc_ok
+  )"));
+  ASSERT_TRUE(monitor->start(cmd, {}));
+  EXPECT_EQ(start_calls.load(), 1);
+  EXPECT_TRUE(monitor->stop());
+}
+
+TEST_F(GenericSensorPluginRosTest, DescriptorGateRejectsMissingDescriptor) {
+  const std::string prefix = "/monitor/desc_missing";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_missing", "prefix": "/monitor/desc_missing", "property_key": "", "require_descriptor": true}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.3);
+
+  std::atomic<int> start_calls{0};
+  auto start_srv = server_node_->create_service<Trigger>(
+      prefix + "/start",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        ++start_calls;
+        resp->success = true;
+      });
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+
+  auto monitor = ctx.monitors.at("sensor_monitor").monitor;
+  hub::Event cmd{};
+  cmd.raw_config = std::make_shared<const YAML::Node>(YAML::Load(R"(
+    type: sensor_monitor
+    data:
+      sensor_id: desc_missing
+  )"));
+  EXPECT_FALSE(monitor->start(cmd, {}));
+  EXPECT_EQ(start_calls.load(), 0);
+  {
+    std::lock_guard<std::mutex> lock(ctx.log_mutex);
+    ASSERT_FALSE(ctx.logged_events.empty());
+    EXPECT_EQ(ctx.logged_events.back().first, "sensor_contract_error");
+    EXPECT_NE(ctx.logged_events.back().second.find("desc_missing"), std::string::npos);
+  }
+}
+
+TEST_F(GenericSensorPluginRosTest, DescriptorGateRejectsVersionMismatch) {
+  const std::string prefix = "/monitor/desc_ver";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_ver", "prefix": "/monitor/desc_ver", "property_key": "", "require_descriptor": true}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.5);
+
+  std::atomic<int> start_calls{0};
+  auto start_srv = server_node_->create_service<Trigger>(
+      prefix + "/start",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        ++start_calls;
+        resp->success = true;
+      });
+  auto desc_pub = make_descriptor_publisher(prefix);
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+  ASSERT_TRUE(wait_until([&] { return desc_pub->get_subscription_count() > 0; }));
+
+  std_msgs::msg::String bad_desc;
+  bad_desc.data = R"({"contract_version":"2","sensor_id":"desc_ver","prefix":"/monitor/desc_ver"})";
+  desc_pub->publish(bad_desc);
+
+  auto monitor = ctx.monitors.at("sensor_monitor").monitor;
+  hub::Event cmd{};
+  cmd.raw_config = std::make_shared<const YAML::Node>(YAML::Load(R"(
+    type: sensor_monitor
+    data:
+      sensor_id: desc_ver
+  )"));
+  EXPECT_FALSE(monitor->start(cmd, {}));
+  EXPECT_EQ(start_calls.load(), 0);
+  {
+    std::lock_guard<std::mutex> lock(ctx.log_mutex);
+    ASSERT_FALSE(ctx.logged_events.empty());
+    EXPECT_EQ(ctx.logged_events.back().first, "sensor_contract_error");
+    EXPECT_NE(ctx.logged_events.back().second.find("contract_version"), std::string::npos);
+  }
+}
+
+TEST_F(GenericSensorPluginRosTest, DescriptorGateRejectsConfigWhenConfigureCapabilityFalse) {
+  const std::string prefix = "/monitor/desc_nocfg";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_nocfg", "prefix": "/monitor/desc_nocfg", "property_key": "", "require_descriptor": true}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.5);
+
+  std::atomic<int> start_calls{0};
+  auto start_srv = server_node_->create_service<Trigger>(
+      prefix + "/start",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        ++start_calls;
+        resp->success = true;
+      });
+  auto desc_pub = make_descriptor_publisher(prefix);
+  desc_pub->publish(make_valid_descriptor("desc_nocfg", prefix, false, false));
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+
+  auto monitor = ctx.monitors.at("sensor_monitor").monitor;
+  hub::Event cmd{};
+  cmd.raw_config = std::make_shared<const YAML::Node>(YAML::Load(R"(
+    type: sensor_monitor
+    data:
+      sensor_id: desc_nocfg
+      config:
+        max_pm25: 10
+  )"));
+  EXPECT_FALSE(monitor->start(cmd, {}));
+  EXPECT_EQ(start_calls.load(), 0);
+  {
+    std::lock_guard<std::mutex> lock(ctx.log_mutex);
+    ASSERT_FALSE(ctx.logged_events.empty());
+    EXPECT_EQ(ctx.logged_events.back().first, "sensor_contract_error");
+    EXPECT_NE(ctx.logged_events.back().second.find("configure"), std::string::npos);
+  }
+}
+
+TEST_F(GenericSensorPluginRosTest, DescriptorGateAllowsMissingWhenNotRequired) {
+  const std::string prefix = "/monitor/desc_legacy";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_legacy", "prefix": "/monitor/desc_legacy", "property_key": "", "require_descriptor": false}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.5);
+
+  std::atomic<int> start_calls{0};
+  auto start_srv = server_node_->create_service<Trigger>(
+      prefix + "/start",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        ++start_calls;
+        resp->success = true;
+      });
+  auto stop_srv = server_node_->create_service<Trigger>(
+      prefix + "/stop",
+      [&](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+        resp->success = true;
+      });
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+
+  auto monitor = ctx.monitors.at("sensor_monitor").monitor;
+  hub::Event cmd{};
+  cmd.raw_config = std::make_shared<const YAML::Node>(YAML::Load(R"(
+    type: sensor_monitor
+    data:
+      sensor_id: desc_legacy
+  )"));
+  ASSERT_TRUE(monitor->start(cmd, {}));
+  EXPECT_EQ(start_calls.load(), 1);
+  EXPECT_TRUE(monitor->stop());
+}
+
+TEST_F(GenericSensorPluginRosTest, HealthReportsReflectDescriptorValidity) {
+  const std::string prefix = "/monitor/desc_health";
+  node_->declare_parameter<std::string>(
+      "generic_sensors_json",
+      R"([{"id": "desc_health", "prefix": "/monitor/desc_health", "property_key": "", "register_health": true, "require_descriptor": true}])");
+  node_->declare_parameter<double>("trigger_service_timeout_seconds", 0.5);
+
+  auto status_pub = server_node_->create_publisher<Status>(
+      prefix + "/status", rclcpp::QoS(rclcpp::KeepLast(10)).best_effort());
+  auto desc_pub = make_descriptor_publisher(prefix);
+
+  GenericSensorPlugin plugin;
+  FakeContext ctx(*node_);
+  plugin.initialize(ctx);
+
+  ASSERT_TRUE(wait_until([&] {
+    return status_pub->get_subscription_count() > 0 && desc_pub->get_subscription_count() > 0;
+  }));
+
+  // 1) OK status while descriptor is missing -> health must be false.
+  Status ok_status;
+  ok_status.level = Status::OK;
+  status_pub->publish(ok_status);
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return !ctx.health_reports.empty();
+  }));
+  {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    EXPECT_EQ(ctx.health_reports.back().first, "desc_health");
+    EXPECT_FALSE(ctx.health_reports.back().second);
+  }
+
+  // 2) Invalid descriptor -> immediately reports unhealthy (false).
+  const size_t before_bad = [&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size();
+  }();
+  std_msgs::msg::String bad_desc;
+  bad_desc.data = R"({"contract_version":"2","sensor_id":"desc_health","prefix":"/monitor/desc_health"})";
+  desc_pub->publish(bad_desc);
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size() > before_bad;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    EXPECT_FALSE(ctx.health_reports.back().second);
+  }
+
+  // 3) Valid descriptor -> recovers to healthy (true).
+  const size_t before_good = [&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size();
+  }();
+  desc_pub->publish(make_valid_descriptor("desc_health", prefix, false, false));
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size() > before_good;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    EXPECT_TRUE(ctx.health_reports.back().second);
+  }
+
+  // 4) Subsequent ERROR status -> false again.
+  const size_t before_err = [&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size();
+  }();
+  Status err_status;
+  err_status.level = Status::ERROR;
+  status_pub->publish(err_status);
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    return ctx.health_reports.size() > before_err;
+  }));
+  {
+    std::lock_guard<std::mutex> lock(ctx.health_mutex);
+    EXPECT_FALSE(ctx.health_reports.back().second);
   }
 }
 

@@ -71,7 +71,7 @@ Example payload:
 ## 4. `<prefix>/descriptor` Payload (`std_msgs/msg/String`, latched)
 
 Published once with `TRANSIENT_LOCAL` durability (`RELIABLE`, `KeepLast(1)`).
-Payload MUST be a valid JSON object. Recommended fields:
+Payload MUST be a valid JSON object validated via `inspection_sensor_sdk::parse_and_validate_descriptor`. Recommended fields:
 
 ```json
 {
@@ -80,12 +80,30 @@ Payload MUST be a valid JSON object. Recommended fields:
   "name": "Dust Sensor",
   "prefix": "/monitor/dust",
   "capabilities": {
+    "monitor": true,
+    "properties": true,
+    "configure": true,
     "task_config_json": true,
-    "restore_defaults": true,
-    "properties": true
+    "restore_defaults": true
   }
 }
 ```
+
+### Descriptor Startup Gate
+
+`GenericSensorPlugin` subscribes to `<prefix>/descriptor` (`KeepLast(1)`, `RELIABLE`, `TRANSIENT_LOCAL`) for every configured sensor and validates incoming descriptors against the expected `sensor_id`, `prefix`, and `properties` capability (when `property_key` is non-empty).
+
+When `GenericSensorMonitor::start()` is called for a configured sensor:
+- If `require_descriptor` is `true` (default):
+  - Waits up to `min(trigger_service_timeout_seconds, 2.0s)` for the latched descriptor if not yet received.
+  - Rejects startup (logs `ERROR` and emits a `sensor_contract_error` event without calling `<prefix>/start`) if the descriptor is missing or fails validation (e.g., `contract_version` mismatch, `sensor_id` mismatch, `prefix` mismatch, missing `properties` capability).
+  - Also rejects startup with `sensor_contract_error` if the task provides `data.config` or `data.thresholds` while the descriptor reports `capabilities.configure == false`.
+- If `require_descriptor` is `false`:
+  - Logs a `WARN` if the descriptor is missing or invalid and allows startup to proceed for backward compatibility with legacy sensors.
+
+When both `register_health` and `require_descriptor` are `true`:
+- Module health is reported as `(status.level < ERROR) && descriptor_valid`.
+- Receiving an invalid descriptor immediately reports `false` (unhealthy) to hub health hooks.
 
 ---
 
@@ -120,8 +138,9 @@ It must be a JSON array of sensor spec objects:
 | `alarm_level` | uint8 | No | `2` | Must be `1` (`WARN`) or `2` (`ERROR`). |
 | `property_timeout_sec` | double | No | `15.0` | Must be finite and `> 0`. |
 | `offline_property_json` | string | No | `""` | If non-empty, must be valid JSON. |
-| `register_health` | bool | No | `false` | When `true`, registers module `id` with hub health hooks and reports `status.level < ERROR` from `<prefix>/status`. |
+| `register_health` | bool | No | `false` | When `true`, registers module `id` with hub health hooks and reports health from `<prefix>/status` (combined with descriptor validity when `require_descriptor` is `true`). |
 | `requires_rearm` | bool | No | `true` | Passed to `register_monitor` for the alias `task_type`. |
+| `require_descriptor` | bool | No | `true` | When `true`, enforces the `<prefix>/descriptor` startup gate (Contract v1 validation + `configure` capability check when task provides `config`/`thresholds`) and requires a valid descriptor for healthy module status. Set to `false` only to tolerate legacy unmigrated sensors with warning logs. |
 
 Example:
 
