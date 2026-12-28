@@ -8,6 +8,9 @@
   <class name="inspection_task_plugins/DiagnosticSensor" type="inspection_task_plugins::DiagnosticSensorPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Monitor DiagnosticStatus and report sensor properties and alarms.</description>
   </class>
+  <class name="inspection_task_plugins/GenericSensor" type="inspection_task_plugins::GenericSensorPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
+    <description>Generic config-driven sensor monitor and property passthrough using official ROS messages.</description>
+  </class>
   <class name="inspection_task_plugins/TriggerTask" type="inspection_task_plugins::TriggerTaskPlugin" base_class_type="inspection_task_hub::ITaskPlugin">
     <description>Execute the standard stand and lie actions.</description>
   </class>

@@ -34,6 +34,7 @@ add_library(inspection_task_plugins SHARED
   src/executors/obstacle_snapshot.cpp
   src/executors/light_controller.cpp
   src/monitoring/diagnostic_sensor_plugin.cpp
+  src/monitoring/generic_sensor_plugin.cpp
   src/monitoring/sensor_properties.cpp
   src/monitoring/sensor_properties_plugin.cpp
   src/executors/media_tasks_plugin.cpp
@@ -72,7 +73,7 @@ pluginlib_export_plugin_description_file(inspection_task_hub plugins.xml)
 install(TARGETS inspection_task_plugins LIBRARY DESTINATION lib)
 install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
 
-install(PROGRAMS scripts/fetch_inspection_reports.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/fetch_inspection_reports.py scripts/validate_sensor_contract.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/inspection_report.css scripts/requirements-pdf.txt DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
@@ -108,6 +109,12 @@ if(BUILD_TESTING)
   target_include_directories(monitor_stop_test PRIVATE include)
   target_link_libraries(monitor_stop_test inspection_task_plugins)
   ament_target_dependencies(monitor_stop_test rclcpp rcl_interfaces diagnostic_msgs std_srvs)
+  ament_add_gtest(generic_sensor_plugin_test test/unit/generic_sensor_plugin_test.cpp
+    ENV ROS_DOMAIN_ID=188 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+        RMW_IMPLEMENTATION=rmw_fastrtps_cpp)
+  target_include_directories(generic_sensor_plugin_test PRIVATE include)
+  target_link_libraries(generic_sensor_plugin_test inspection_task_plugins inspection_task_hub::task_hub_core)
+  ament_target_dependencies(generic_sensor_plugin_test pluginlib rclcpp rcl_interfaces std_msgs std_srvs diagnostic_msgs)
   foreach(sensor_test IN ITEMS atmospheric_monitor_test ultrahigh_monitor_test alarm_rearm_smoke_test smoke_alarm_metadata_test)
     add_executable(${sensor_test} test/unit/${sensor_test}.cpp)
     target_include_directories(${sensor_test} PRIVATE include)
